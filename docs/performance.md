@@ -1829,3 +1829,106 @@ full-tree peak on `tree` fell from 683 to 38 MiB on macOS and from 686 to 43 MiB
 
 The [raw measurements](research/gdu/README.md) hold every run of both builds, the exact
 commands and the full environment records.
+
+## Tree modification time
+
+[Tree modified](cli.md#modification-age) costs one optional table per
+snapshot. A reverse pass over the arena visits every node and child edge
+once. A pass over the attached issues accounts for vanished names without
+child nodes. The cost is linear in nodes plus issues. Each slot holds a
+coverage tag and, where available, the winning node ID. Lookup is constant
+time. The table holds no paths or copies of the scan. Details and report
+output reconstruct each requested path. Serializing many long contributor
+paths can therefore dominate the fold.
+
+Explorer and Search build the table on the query worker when first needed,
+then share it until a replacement scan or removal projection invalidates it.
+Reversing order or changing a bound reuses the same evidence. A report
+builds one table when either `--age-source tree` or `--sort tree-modified`
+is requested. The pre-existing age visibility table costs another four
+bytes per node only with active report bounds. It never shortens the fold.
+
+For [#61](https://github.com/ziflex/sweep/issues/61), keep ordinary
+`scan --depth 0` without age bounds or tree options eligible for a future
+summary experiment. It pays no tree time pass or table today. An explicit
+tree option at depth zero still reports the winner, path and coverage from
+the entire subtree. Keep that case on the full snapshot until an alternative
+can reproduce these, including ties, gaps, nested roots and age counts.
+Traversal and scanner dispatch are unchanged.
+
+### Release comparison
+
+Measured on 2026-12-29 with Rust 1.100.1 and the release settings above,
+against [e1e34f3e8604](https://github.com/ziflex/sweep/commit/e1e34f3e86049c38c40fc417bbf0774273e815f6).
+Both systems used the same Apple M2 Max host. macOS 26.7.3 ran natively
+on arm64. Linux 7.0.0-48-generic ran in the [Ubuntu arm64 VM](linux-vm.md)
+with four virtual CPUs and 8 GiB. The fixtures use `ScanBuilder` in memory.
+These are post-scan costs. Linux x86-64 and physical Linux hardware were
+not measured.
+
+Each cell is the median of 12 separate processes per case after one
+discarded warm-up, rotating and reversing base, off and on. **Base** and
+**off** use entry Modified and Entry bounds. **On** uses Tree modified and
+Tree bounds. The cold column times the first table build on an installed
+result. A dash means no build and zero retained table bytes. **Sort** runs
+a name-mode Search over all nodes, newest first. **Filter** runs Search
+with only `--newer-than 1d` and stable traversal order. **Listing** sorts
+the wide directory's immediate children. Each warm measurement follows an
+untimed run and checks the entire ordered result against it. **Depth 0**
+builds and writes the root-only JSON report without bounds, after dropping
+the interactive table. It includes a fresh fold on each Tree report. The
+harness compares the output bytes against a warm-up and verifies the deep
+winner. RSS is the child process high-water mark from `wait4`, including
+fixture construction, query scratch space and validation.
+
+| Host | Shape | Build | Cold (ms) | Sort (ms) | Filter (ms) | Listing (ms) | Depth 0 (µs) | Peak RSS (MiB) |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| macOS | Wide | Base | — | 3.074 | 1.635 | 2.505 | 3.19 | 39.92 |
+| macOS | Wide | Off | — | 3.208 | 1.665 | 2.644 | 5.79 | 39.95 |
+| macOS | Wide | On | 0.414 | 3.240 | 1.805 | 2.724 | 412.73 | 39.69 |
+| macOS | Deep | Base | — | 1.332 | 1.252 | — | 3.48 | 27.95 |
+| macOS | Deep | Off | — | 1.437 | 1.326 | — | 5.42 | 28.03 |
+| macOS | Deep | On | 0.432 | 1.462 | 1.451 | — | 1100.69 | 28.39 |
+| Linux | Wide | Base | — | 3.331 | 1.695 | 2.650 | 2.29 | 30.63 |
+| Linux | Wide | Off | — | 3.485 | 1.759 | 2.741 | 2.21 | 31.03 |
+| Linux | Wide | On | 0.472 | 3.726 | 1.980 | 2.860 | 445.01 | 31.00 |
+| Linux | Deep | Base | — | 1.473 | 1.330 | — | 2.31 | 25.90 |
+| Linux | Deep | Off | — | 1.477 | 1.352 | — | 2.35 | 25.89 |
+| Linux | Deep | On | 0.522 | 1.523 | 1.440 | — | 1474.58 | 26.36 |
+
+- **Wide** has a root, a directory and 100,000 files (100,002 nodes).
+  The fixed cutoff selects 46,553 files. Tree also includes both ancestors.
+  The table retains 800,016 bytes.
+- **Deep** has a root and a 100,000-directory chain (100,001 nodes).
+  Timestamps increase by 1 ns per level. Every node passes the filter.
+  Entry sorting reverses the chain and Tree keeps preorder on ties.
+  The table retains 800,008 bytes. The one emitted path to the deepest
+  contributor expands the report from 1,299 to 201,469 bytes.
+
+The table capacities above exclude the fixed shared header. They measure
+retention directly. Fixture construction can set peak RSS before any
+table is allocated. Entry-only warm times rose by up to about 8% in this
+run, with no new whole-tree pass. The few-microsecond depth-zero control
+varies with allocation and timing noise. None of these timings is a gate.
+
+### Repeating the measurement
+
+Build [the TUI harness](../benches/tui.rs) with
+`cargo build --locked --release --bench tui --message-format=json`. Take the
+`executable` for the `tui` bench from the compiler artifacts. Each invocation
+of the binary prints one JSON record with nanoseconds, byte counts and
+match counts.
+
+```sh
+for case in wide-entry wide-tree deep-entry deep-tree; do
+    SWEEP_TREE_TIME="$case" "$bench" --bench
+done
+```
+
+For the base build, use the base library and its original `benches/tui.rs`.
+Copy the module declaration, `criterion_main!(run)`, `run` and the
+[measurement module](../benches/tui/tree_time.rs) from this revision.
+Remove just the `"tree"` arm in `measure` and the two `tree:` initializers
+absent from the base types. Run only the two `entry` cases. Normal
+`cargo test --locked --bench tui` exercises all four candidate cases on
+smaller inputs.

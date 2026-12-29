@@ -143,6 +143,7 @@ fn competing_views_keep_their_measurements_in_review_and_cannot_be_selected() {
         min_size: 0,
         home: "/home/u".into(),
         age: Default::default(),
+        sort: Default::default(),
         theme: crate::tui::Theme::Mono,
         platform: crate::platform::Platform::Darwin,
     };

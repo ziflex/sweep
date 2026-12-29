@@ -22,6 +22,7 @@ use super::reconcile::{self, Dropped};
 use super::scope::{Chooser, Proposal, ScopeFrame};
 use super::state::{Filter, Measure, Sort, SortKey, TypeFilter};
 use super::text;
+use super::tree_time;
 use crate::classify::{
     Acc, Analysis, Contribution, Group, GroupBy, GroupKey, RegistryContext, Selector,
 };
@@ -117,6 +118,7 @@ pub const EXIT_INTERRUPTED: i32 = 130;
 pub struct Config {
     pub request: ScanRequest,
     pub measure: Measure,
+    pub sort: Sort,
     /// Initial explorer filter threshold.
     pub min_size: u64,
     pub home: crate::Home,
@@ -416,6 +418,7 @@ pub struct Loaded {
     /// Registered locations resolved for this generation.
     pub locations: Arc<RegistryContext>,
     pub analysis: AnalysisState,
+    pub(super) tree: tree_time::State,
 }
 
 impl Loaded {
@@ -454,10 +457,19 @@ pub struct Explorer {
     pub dir: Option<NodeId>,
     pub cursor: Cursor,
     pub listing: Option<Listing>,
+    /// Restore this child after the summary arrives, without letting it act as a row.
+    restore: Option<PendingRow>,
     /// Last highlighted child per directory (ordinary navigation keeps it).
     memory: HashMap<NodeId, NodeId>,
     /// Overview row the explorer was entered from (for `[` / `]`).
     pub root_row: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingRow {
+    id: NodeId,
+    /// A jump may clear a filter hiding the target. Later edits take precedence.
+    reveal_if: Option<Filter>,
 }
 
 /// A list computed by the query worker.
@@ -711,7 +723,7 @@ impl App {
             view: View::Overview,
             mode: Mode::Normal,
             measure: cfg.measure,
-            sort: Sort::default(),
+            sort: cfg.sort,
             filter: Filter {
                 min_size: cfg.min_size,
                 age: cfg.age,
@@ -973,6 +985,13 @@ impl App {
                 {
                     d.analysis = AnalysisState::Failed(e.clone());
                 }
+
+                if let Some(d) = &mut self.data
+                    && d.tree.pending().is_some()
+                {
+                    d.tree = tree_time::State::Failed;
+                }
+
                 self.analysis_changed();
                 self.review_lost(&e);
                 self.message = Some(format!("Error: {e}"));
@@ -1157,6 +1176,7 @@ impl App {
             QueryKind::Search,
             QueryKind::Files,
             QueryKind::Classify,
+            QueryKind::TreeTimes,
             QueryKind::Selection,
         ] {
             self.effects.push(Effect::CancelQuery(kind));
@@ -1204,6 +1224,8 @@ impl App {
             std::iter::successors(Some(dir), |&id| d.result.node(id).parent()).find_map(visible)
         });
         d.projection = projection;
+        d.tree = tree_time::State::Idle;
+        self.explorer.restore = None;
         self.selection_changed();
         self.explorer.listing = None;
         self.explorer.root_row = None;
@@ -1387,12 +1409,25 @@ impl App {
                 } else {
                     find(dir)
                 };
-                row = self.explorer_row().and_then(surviving);
+                row = self
+                    .explorer_row()
+                    .or_else(|| self.explorer.restore.as_ref().map(|r| r.id))
+                    .and_then(surviving);
             }
         }
         let had_review = self.review.preparation != super::review::Preparation::NotPrepared;
         self.invalidate_review();
+
+        if self
+            .data
+            .as_ref()
+            .is_some_and(|d| d.tree.pending().is_some())
+        {
+            self.effects.push(Effect::CancelQuery(QueryKind::TreeTimes));
+        }
+
         self.data = Some(loaded);
+        self.sync_tree_times();
         self.start_analysis();
         self.phase = Phase::Browsing;
         self.explorer = explorer;
@@ -1482,6 +1517,7 @@ impl App {
             };
         self.review_answer(a.id, &a.output);
         match a.output {
+            Output::TreeTimes(times) => self.finish_tree_times(a.id, Some(times)),
             Output::Diagnostics(index) if self.diagnostics.pending == Some(a.id) => {
                 self.diagnostics.pending = None;
                 if self
@@ -1523,6 +1559,7 @@ impl App {
             Output::Failed(f) => {
                 let msg = format!("query failed: {}", f.message);
                 match f.kind {
+                    QueryKind::TreeTimes => self.finish_tree_times(a.id, None),
                     QueryKind::Diagnostics if self.diagnostics.pending == Some(a.id) => {
                         self.diagnostics.pending = None;
                         self.diagnostics.error = Some(msg);
@@ -1869,7 +1906,7 @@ impl App {
                     self.run_files();
                 }
                 KeyCode::Char('s') => {
-                    self.files.sort = self.files.sort.cycled();
+                    self.files.sort = self.files.sort.cycled_files();
                     self.run_files();
                 }
                 KeyCode::Char('S') => {
@@ -1888,12 +1925,18 @@ impl App {
                         error: None,
                     }
                 }
-                KeyCode::Char('s') => {
-                    self.search.sort = self.search.sort.cycled();
-                    self.run_search();
-                }
-                KeyCode::Char('S') => {
-                    self.search.sort = self.search.sort.reversed();
+                KeyCode::Char('s' | 'S') if self.search.error.is_none() => {
+                    let next = if k.code == KeyCode::Char('s') {
+                        self.search.sort.cycled()
+                    } else {
+                        self.search.sort.reversed()
+                    };
+
+                    if self.needs_tree(View::Search) || next.needs_tree(self.search.age) {
+                        self.search.list.reset_for(Some);
+                    }
+
+                    self.search.sort = next;
                     self.run_search();
                 }
                 _ => {}
@@ -2339,6 +2382,7 @@ impl App {
             self.explorer.memory.insert(cur, row);
         }
         self.explorer.dir = Some(dir);
+        self.explorer.restore = None;
         self.explorer.cursor = Cursor::default();
         if !self.query.is_empty() {
             self.query.clear();
@@ -2411,6 +2455,14 @@ impl App {
 
     /// Puts the explorer cursor on `id` if it is listed.
     pub(super) fn highlight(&mut self, id: NodeId) {
+        if self.explorer.listing.is_none() && self.needs_tree(View::Explorer) {
+            self.explorer.restore = Some(PendingRow {
+                id,
+                reveal_if: None,
+            });
+            return;
+        }
+
         let h = super::views::list_rows_for(self, View::Explorer);
         if let Some(l) = self.explorer.listing.as_ref()
             && let Some(i) = l.position(id)
@@ -2423,10 +2475,35 @@ impl App {
     /// Rebuilds the explorer listing if anything it depends on changed,
     /// keeping the cursor on the same entry.
     pub fn refresh_listing(&mut self) {
+        self.sync_tree_times();
         let (Some(d), Some(dir)) = (self.data.as_ref(), self.explorer.dir) else {
             return;
         };
+
+        let tree = if self.needs_tree(View::Explorer) {
+            let Some(times) = d.tree.ready() else {
+                if let Some(old) = self.explorer.listing.take()
+                    && old.key.dir == dir
+                {
+                    self.explorer.restore =
+                        old.rows
+                            .get(self.explorer.cursor.index)
+                            .map(|&id| PendingRow {
+                                id,
+                                reveal_if: None,
+                            });
+                }
+
+                return;
+            };
+
+            Some(times.clone())
+        } else {
+            None
+        };
+
         let key = ListingKey {
+            tree,
             generation: d.generation,
             dir,
             measure: self.measure,
@@ -2438,11 +2515,15 @@ impl App {
         if self.explorer.listing.as_ref().is_some_and(|l| l.key == key) {
             return;
         }
-        let keep = self.explorer_row().filter(|_| {
-            self.explorer
-                .listing
-                .as_ref()
-                .is_some_and(|l| l.key.dir == dir)
+
+        let restore = self.explorer.restore.take();
+        let keep = restore.as_ref().map(|r| r.id).or_else(|| {
+            self.explorer_row().filter(|_| {
+                self.explorer
+                    .listing
+                    .as_ref()
+                    .is_some_and(|l| l.key.dir == dir)
+            })
         });
         let listing = Listing::projected(
             &d.result,
@@ -2451,6 +2532,18 @@ impl App {
             &d.projection,
         );
         self.explorer.listing = Some(listing);
+
+        if let Some(PendingRow {
+            id,
+            reveal_if: Some(filter),
+        }) = restore
+            && self.filter == filter
+            && self.query.is_empty()
+        {
+            self.reveal(id);
+            return;
+        }
+
         let h = super::views::list_rows_for(self, View::Explorer);
         let len = self.list_len_explorer();
         match keep.and_then(|id| self.explorer.listing.as_ref().and_then(|l| l.position(id))) {
@@ -2476,21 +2569,28 @@ impl App {
         self.view = View::Explorer;
         self.root_row_for(dir);
         self.open_dir(dir);
-        if let Some(t) = target {
-            if self
-                .explorer
-                .listing
-                .as_ref()
-                .and_then(|l| l.position(t))
-                .is_none()
-            {
-                self.filter = Filter::default();
-                self.query.clear();
-                self.refresh_listing();
-                self.message = Some("Filters cleared to show the entry".into());
-            }
-            self.highlight(t);
+        if let Some(id) = target {
+            self.reveal(id);
         }
+    }
+
+    fn reveal(&mut self, id: NodeId) {
+        let Some(listing) = &self.explorer.listing else {
+            self.explorer.restore = Some(PendingRow {
+                id,
+                reveal_if: Some(self.filter.clone()),
+            });
+            return;
+        };
+
+        if listing.position(id).is_none() {
+            self.filter = Filter::default();
+            self.query.clear();
+            self.refresh_listing();
+            self.message = Some("Filters cleared to show the entry".into());
+        }
+
+        self.highlight(id);
     }
 
     pub(super) fn root_row_for(&mut self, dir: NodeId) {
@@ -2739,18 +2839,32 @@ impl App {
         };
         self.search.error = None;
         self.search.min_size = min;
+        self.sync_tree_times();
 
         if text.is_empty()
             && min == 0
             && self.search.kind == TypeFilter::All
-            && !self.search.age.active()
+            && self.search.age == AgeFilter::default()
         {
             self.effects.push(Effect::CancelQuery(QueryKind::Search));
             self.search.list = QueryList::default();
             return;
         }
 
+        let tree = if self.needs_tree(View::Search) {
+            let Some(times) = self.data.as_ref().and_then(|d| d.tree.ready()) else {
+                self.effects.push(Effect::CancelQuery(QueryKind::Search));
+                self.search.list.reset_for(Some);
+                return;
+            };
+
+            Some(times.clone())
+        } else {
+            None
+        };
+
         let spec = SearchSpec {
+            tree,
             age: self.search.age,
             text,
             by_path: self.search.by_path,
@@ -2995,6 +3109,7 @@ fn build_loaded(
         not_present,
         locations,
         analysis: AnalysisState::Pending(None),
+        tree: tree_time::State::Idle,
     }
 }
 
@@ -3024,11 +3139,12 @@ fn sort_rows(
 }
 
 /// The sort key names shown in help.
-pub fn sort_keys() -> [SortKey; 5] {
+pub fn sort_keys() -> [SortKey; 6] {
     [
         SortKey::Size,
         SortKey::Name,
         SortKey::Modified,
+        SortKey::TreeModified,
         SortKey::Entries,
         SortKey::Kind,
     ]
@@ -3070,6 +3186,7 @@ mod tests {
             min_size: 0,
             home: "/home/u".into(),
             age: Default::default(),
+            sort: Default::default(),
             theme: crate::tui::Theme::Mono,
             platform: crate::platform::Platform::Darwin,
         };
@@ -3303,6 +3420,7 @@ mod tests {
             min_size: 0,
             home: "/home/u".into(),
             age: Default::default(),
+            sort: Default::default(),
             theme: crate::tui::Theme::Terminal,
             platform: crate::platform::Platform::Darwin,
         }

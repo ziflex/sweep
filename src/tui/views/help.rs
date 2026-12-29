@@ -42,7 +42,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("m", "measure: allocated → logical → unique"),
     (
         "s / S",
-        "sort key (size, name, modified, entries, type) / reverse",
+        "sort by size, name, modified, tree modified, entries or type / reverse · Largest Files skips tree modified",
     ),
     ("/", "filter the current list by name (live)"),
     (
@@ -55,7 +55,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "Age fields",
-        "↑↓ move · Enter applies both · Esc discards · ^U clears a field · blank removes its bound",
+        "↑↓ move · ← Entry or → Tree · Enter applies source and bounds · Esc discards · ^U clears a field",
     ),
     (
         "Age range",
@@ -157,7 +157,9 @@ const NOTES: &[&str] = &[
     "First column: * selected, + included by a selected folder, - contains selected entries. A folder marked - stays unselected.",
     "Nested selections count once in size totals. Unique within the selection counts each shared allocation once.",
     "Labels (Label column, details, artifacts view) say what an entry appears to be and why; ~ inferred, ? ambiguous, ↳ inherited from a parent, + more labels. They never say whether anything may be deleted.",
-    "Age uses the entry’s own modification time. A directory can stay old when a nested file changes. Unknown times are counted separately. Future times pass newer-only filters. Age cannot tell you what to delete.",
+    "Modified uses the entry’s own time. Tree modified includes the latest change observed on the entry or a scanned descendant, even when hidden. Open Details for the contributor.",
+    "Partial (≥) means unseen entries may be newer. A recent observation can prove a newer-only match. Older and bounded ranges need complete evidence. Unknown means no usable time.",
+    "Future times pass newer-only filters. Modification times cannot establish last access, use or whether to delete.",
     "Only an explicitly confirmed manual Sweep permanently deletes entries.",
     "Pause builds and file syncing before deleting. Changes can make Sweep delete a different file.",
     "If a denied entry is verified to remain, Sweep keeps its branch and can still delete other confirmed entries.",

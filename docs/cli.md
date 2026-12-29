@@ -284,6 +284,8 @@ Unreadable locations can leave an incomplete report even on exit 0.
 | `--workers N` | scan, explore, files, artifacts, plan | Concurrent directory reads, at most 256. Omitted or `0` uses the available CPU count clamped to 1–8. A negative or larger value is a usage error (exit 2). |
 | `--no-progress` | scan, files, artifacts, plan | Suppress progress on terminal stderr. Progress is already off for `TERM=dumb` and redirected stderr. |
 | `--sort allocated` or `--sort logical` | scan, files, artifacts, explore | Order by size or set the explorer's initial measure. Default is allocated. |
+| `--sort tree-modified` | bare sweep, scan, explore | Order by latest observed tree modification, newest first. Leaves the age source unchanged. Explorer starts with allocated sizes. |
+| `--age-source entry` or `--age-source tree` | bare sweep, scan, explore | Choose the [modification time](#modification-age) used by both age bounds. The default is `entry`. |
 | `--min-size SIZE` | scan, files, artifacts, plan, explore | Filter displayed entries. Files starts at 100 MB, other commands at zero. |
 | `--older-than AGE` | bare sweep, scan, files, explore | Show entries last modified strictly more than AGE before the scan started. |
 | `--newer-than AGE` | bare sweep, scan, files, explore | Show entries last modified strictly after the scan start minus AGE. |
@@ -342,16 +344,58 @@ before discovery or scanning.
 Both cutoffs exclude equality. If the scan starts at noon UTC on January 31,
 2026, the second example accepts timestamps strictly between noon on
 January 1 and noon on January 24 UTC. A future timestamp passes a newer-only
-filter. Missing metadata and zero timestamps count as unknown and cannot
-match an active age filter.
+filter. Sweep compares signed nanoseconds. Missing metadata and the zero
+timestamp supply no date.
 
-Sweep uses each entry's own modification time. A directory can look old
-even after a file inside it changes. Age says nothing about whether an
-entry is safe to remove. Filters leave traversal, totals and issues intact.
-`scan` keeps all requested roots and shows the ancestors needed to reach
-matches within the depth limit. It labels rows outside the range as
-`[context]`. The row limit still applies per directory. In an interactive
-session these flags initialize the [Explorer filters](tui.md#modification-age).
+**Entry** uses each entry's own modification time. A directory can look old
+even after a file inside it changes. This is the default and the only source
+for `files`. An entry without a date cannot match an active Entry filter.
+
+**Tree** uses the latest modification observed on the entry or any scanned
+descendant. To keep the largest folders first while finding recent edits,
+change the age source and leave size sorting in place.
+
+```sh
+sweep explore ~/Downloads --age-source tree --newer-than 7d --min-size 100MiB
+sweep scan ~/Downloads --age-source tree --older-than 30d --depth 1 --json
+sweep scan ~/Downloads --sort tree-modified --depth 1 --top 20
+```
+
+The last command changes the order and shows the evidence. Its age source
+remains Entry. Either tree option exposes dates, coverage and contributors
+without requiring a bound. Neither option changes bare Sweep's choice of
+terminal or report. Other commands reject these options with exit 2.
+
+| Tree evidence | What the date establishes | Effect of age bounds |
+| --- | --- | --- |
+| Known | Latest modification across the whole observed subtree | Both strict comparisons apply. |
+| Partial | A lower bound. An unseen change may be newer. | A date strictly after a newer-only cutoff matches. A date at or after an older-than cutoff rules out a match. Every other case is indeterminate. |
+| Unknown | No usable date | Indeterminate for any active bound. |
+
+Only definite matches pass. Counts of indeterminate rows distinguish
+unknown times from partial observations before the row limit. For example,
+if an unreadable folder has a sibling edited yesterday, their parent can
+match `--newer-than 7d`. A month-old observation with the same gap proves
+neither that match nor `--older-than 7d`.
+
+An empty, readable directory uses its own time. A symlink contributes only
+its own time. A missing date, unread or interrupted listing, vanished name
+or skipped entry leaves a gap in its ancestors. Excluded, other-filesystem
+and already-visited placeholders contribute no time, even if their own
+metadata is available. A filesystem actually traversed contributes normally.
+On ties, the entry itself wins, then the first descendant in bytewise
+name preorder. Each hard-link path remains a separate observation.
+
+Sweep computes these dates before applying filters or display limits. A
+4 KiB file can supply the date of a 200 MiB directory even below `--depth`.
+All requested roots remain, with `[context]` on roots and ancestors needed
+to reach matches within depth. A rejected parent can have a matching child.
+The per-directory row limit still applies. Traversal, totals, issues and
+ordinary scan completeness do not change.
+
+Modification times cannot establish last access, use or whether to delete.
+See the [Explorer controls](tui.md#modification-age) and
+[JSON evidence](json-output.md#tree-modification-evidence).
 
 ## Using reports in scripts
 

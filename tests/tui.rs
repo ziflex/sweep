@@ -50,6 +50,7 @@ fn config(roots: &[&str]) -> Config {
         min_size: 0,
         home: "/home/u".into(),
         age: Default::default(),
+        sort: Default::default(),
         theme: sweep::tui::Theme::Mono,
         platform: sweep::platform::Platform::Darwin,
     }

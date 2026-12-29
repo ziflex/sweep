@@ -1,0 +1,10 @@
+ Explorer            allocated · size ↓
+ /Downloads  INCOMPLETE
+ Tree Age <7d · ≥ partial · f age
+ Uncertain: 1 unknown, 1 partial
+         Size Name           Tree (UTC)
+     262.1 MB album/         2026-01-24
+ ! ≥ 209.7 MB archive/       ≥2026-01-30
+
+ filter: ≥ 104.9 MB 2 hidden
+ ↑↓ move · Enter open · ? help · q quit

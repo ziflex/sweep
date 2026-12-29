@@ -642,3 +642,55 @@ fn scope_replacement_preserves_age_until_the_new_scan_installs() {
     assert!(!t.app().search.age.active());
     assert!(t.app().search.list.rows.is_none());
 }
+
+#[test]
+fn changing_scope_rebuilds_tree_times_for_explorer_and_clears_search() {
+    use sweep::report::{AgeFilter, AgeSource};
+
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/old/first", 42, 42)
+        .set_mtime("/r/old", 1)
+        .file("/home/u/new/second", 10, 10)
+        .set_mtime("/home/u/new", 1);
+    let mut t = ready(&fs, &["/r"], 100, 18);
+    open_filter_field(&mut t, 7);
+    t.key(KeyCode::Right);
+    t.key(KeyCode::Enter);
+    t.chars("5f");
+    t.key(KeyCode::Right);
+    t.key(KeyCode::Enter);
+    assert!(t.settle());
+
+    let times = |t: &Harness| {
+        t.app()
+            .explorer
+            .listing
+            .as_ref()
+            .unwrap()
+            .key
+            .tree
+            .clone()
+            .unwrap()
+    };
+
+    let previous = times(&t);
+    assert_eq!(t.app().search.age.source(), AgeSource::Tree);
+    assert_eq!(t.app().search.list.rows.as_ref().unwrap().rows.len(), 3);
+    let mut gate = fs.gate_resolve(HOME);
+    preview(&mut t, "j");
+    confirm(&mut t);
+    gate.entered.recv_timeout(WAIT).unwrap();
+    assert_eq!(times(&t), previous);
+    gate.release();
+    assert!(t.settle());
+    assert_eq!(t.app().filter.age.source(), AgeSource::Tree);
+    assert_eq!(t.app().search.age, AgeFilter::default());
+    assert!(t.app().search.list.rows.is_none());
+    let current = res(&t);
+    assert!(!previous.belongs_to(&current));
+    let observation = times(&t).get(&current, node(&t, "/home/u/new")).unwrap();
+    assert_eq!(
+        observation.contributor.unwrap().id(),
+        node(&t, "/home/u/new/second")
+    );
+}

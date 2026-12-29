@@ -6,7 +6,7 @@
 │ Ecosystem:         any               │
 │ Role:              any               │
 │ Unclassified only: no                │
-│ Older than:                          │
+│ Age fields: ← [Entry]  Tree →        │
 └──────────────────────────────────────┘
  Filters never change totals.
  ↑↓ field Enter close ^R reset Esc close

@@ -1,6 +1,6 @@
  sweep  1       allocated · sort size ↓
  /r  INCOMPLETE
- Age >20d <30d · 1 unknown · f age
+ Entry Age >20d <30d · 1 unknown · f age
          Size Name
  (9 entries hidden by filters)
 

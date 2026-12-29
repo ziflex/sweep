@@ -4129,3 +4129,110 @@ fn age_flags_apply_to_files_explicit_scan_and_redirected_home() {
         assert_eq!(e.json()["matched"]["count"], 1);
     }
 }
+
+#[test]
+fn tree_options_are_specific_to_scan_explore_and_bare_routing() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    for platform in [Platform::Darwin, Platform::Linux] {
+        let mut e = Env::new();
+        e.platform = platform;
+
+        for route in [&[][..], &["scan"], &["explore"]] {
+            for flags in [
+                &["--age-source", "unknown"][..],
+                &[
+                    "--age-source",
+                    "tree",
+                    "--older-than",
+                    "7d",
+                    "--newer-than",
+                    "1w",
+                ],
+                &["--age-source", "tree", "--age-source", "entry"],
+                &["--sort", "tree"],
+            ] {
+                let args = [route, &["--probe"], flags].concat();
+                assert_eq!(e.run(&args), 2, "{args:?}");
+                assert!(e.out.is_empty());
+            }
+
+            assert_eq!(e.run(&[route, &["--help"]].concat()), 0);
+            assert!(e.out.contains("--age-source") && e.out.contains("tree-modified"));
+        }
+
+        for route in ["files", "artifacts", "plan", "targets", "disk", "version"] {
+            assert_eq!(e.run(&[route, "--age-source", "entry"]), 2);
+            assert_eq!(e.run(&[route, "--age-source", "tree"]), 2);
+            assert_eq!(e.run(&[route, "--sort", "tree-modified"]), 2);
+            assert_eq!(e.run(&[route, "--help"]), 0);
+            assert!(!e.out.contains("--age-source") && !e.out.contains("tree-modified"));
+        }
+
+        assert_eq!(
+            e.run(&["explore", "--age-source", "tree", "--sort", "tree-modified"]),
+            1
+        );
+        assert!(e.err.contains("interactive terminal"));
+        assert_eq!(e.providers.load(SeqCst), 0);
+        assert_eq!(e.calls.reads.load(SeqCst), 0);
+        assert_eq!(e.calls.probes.load(SeqCst), 0);
+        assert_eq!(e.calls.terminal.load(SeqCst), 0);
+    }
+}
+
+#[test]
+fn tree_sort_is_independent_of_age_source_and_measure() {
+    for platform in [Platform::Darwin, Platform::Linux] {
+        let fs = MemFs::new();
+        fs.file("/home/u/archive/deep/today", 1, 1)
+            .set_mtime("/home/u/archive/deep/today", i64::MAX)
+            .set_mtime("/home/u/archive", 1)
+            .file("/home/u/large", 50, 300)
+            .set_mtime("/home/u/large", 1)
+            .file("/home/u/sparse", 500, 20)
+            .set_mtime("/home/u/sparse", 0);
+        let mut e = Env::with(fs);
+        e.platform = platform;
+
+        for route in [&["--home", "--json"][..], &["scan", "/home/u", "--json"]] {
+            let mut run = |args: &[&str]| {
+                assert_eq!(e.run(&[route, args].concat()), 0, "{}", e.err);
+                e.json()
+            };
+
+            let names = |doc: &serde_json::Value| {
+                doc["roots"][0]["entry"]["children"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["name"].as_str().unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            };
+
+            let plain = run(&[]);
+            assert_eq!(names(&plain), ["large", "sparse", "archive"]);
+            assert!(plain["presentation"].get("age_source").is_none());
+            assert!(plain["roots"][0]["entry"].get("tree_modified").is_none());
+            let tree = run(&["--age-source", "tree"]);
+            assert_eq!(names(&tree), names(&plain));
+            assert_eq!(tree["presentation"]["age_source"], "tree");
+            assert_eq!(tree["totals"], plain["totals"]);
+            assert_eq!(
+                names(&run(&["--age-source", "tree", "--sort", "logical"])),
+                ["sparse", "large", "archive"]
+            );
+            let sorted = run(&["--sort", "tree-modified"]);
+            assert_eq!(names(&sorted), ["archive", "large", "sparse"]);
+            assert_eq!(sorted["presentation"]["age_source"], "entry");
+            assert_eq!(sorted["presentation"]["sort"], "tree-modified");
+            let recent = run(&["--sort", "tree-modified", "--newer-than", "7d"]);
+            assert!(recent["roots"][0]["entry"].get("children").is_none());
+            assert_eq!(recent["presentation"]["unknown_mtime"], 1);
+            let recent = run(&["--age-source", "tree", "--newer-than", "7d"]);
+            assert_eq!(names(&recent), ["archive"]);
+            assert_eq!(recent["presentation"]["unknown_tree_mtime"], 1);
+            assert!(recent["presentation"].get("unknown_mtime").is_none());
+        }
+    }
+}

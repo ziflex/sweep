@@ -1,0 +1,10 @@
+┌ Filters · 8/9 · ↑↓ ──────────────────┐
+│ Ecosystem:         any               │
+│ Role:              any               │
+│ Unclassified only: no                │
+│ Older than:        ▏                 │
+│ Newer than:        7d                │
+│ Age fields: ← Entry  [Tree] →        │
+└──────────────────────────────────────┘
+ Use 2h, 3d or 1w · blank clears bound
+ ↑↓  Enter apply  ^U clear  Esc discard

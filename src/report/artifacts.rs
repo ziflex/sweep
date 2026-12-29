@@ -308,7 +308,7 @@ pub fn build_artifacts(
         })
         .collect();
     let key = |r: &&crate::classify::ArtifactRoot| match o.sort {
-        SortKey::Allocated => (r.inclusive.allocated, r.inclusive.logical),
+        SortKey::Allocated | SortKey::TreeModified => (r.inclusive.allocated, r.inclusive.logical),
         SortKey::Logical => (r.inclusive.logical, r.inclusive.allocated),
     };
     let mut paths: std::collections::HashMap<u32, Vec<u8>> = std::collections::HashMap::new();
@@ -424,10 +424,10 @@ pub fn build_artifacts(
                 depth: 0,
                 top: o.top,
                 min_size: o.min_size,
-                sort: o.sort,
+                sort: o.sort.size_order(),
                 age: Default::default(),
             },
-            0,
+            Default::default(),
         ),
         classification: ClassificationSection {
             ruleset_version: crate::classify::rules::RULESET_VERSION,

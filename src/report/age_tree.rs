@@ -2,7 +2,7 @@
 //! the remaining depth. Covered roots can reach the same node at different
 //! depths, so a single "has matches" bit would show spurious context.
 
-use super::Options;
+use super::{Options, TreeTimes, age::Indeterminate};
 use crate::storage::{NodeId, ScanResult};
 
 /// One slot per node, shared by the lazy children of every requested root.
@@ -12,7 +12,11 @@ pub(super) struct AgeTree {
 }
 
 impl AgeTree {
-    pub(super) fn build(res: &ScanResult, options: Options) -> (Self, usize) {
+    pub(super) fn build(
+        res: &ScanResult,
+        options: Options,
+        times: Option<&TreeTimes>,
+    ) -> (Self, Indeterminate) {
         let mut distance = vec![u32::MAX; res.len()];
 
         // First find the depth from the nearest requested root. Count an
@@ -32,7 +36,7 @@ impl AgeTree {
         // Reuse the slots for distance to the closest eligible match.
         // u32::MAX cannot be a real distance in the u32-indexed arena.
         let age = options.age.at(res.info().started);
-        let mut unknown = 0;
+        let mut counts = Indeterminate::default();
 
         for i in (0..res.len()).rev() {
             let depth = distance[i];
@@ -48,7 +52,9 @@ impl AgeTree {
                 continue;
             }
 
-            distance[i] = if age.accepts(&node, &mut unknown) {
+            let time = times.and_then(|t| t.get(res, node.id()));
+
+            distance[i] = if age.accepts(&node, time, &mut counts) {
                 0
             } else {
                 // A covered root is always shown on its own. For the path
@@ -65,7 +71,7 @@ impl AgeTree {
             };
         }
 
-        (Self { distance }, unknown)
+        (Self { distance }, counts)
     }
 
     pub(super) fn context(&self, id: NodeId) -> bool {

@@ -184,6 +184,8 @@ fn age_fields_survive_resize_and_scope_changes_reset_search() {
     pty.wait_screen(40, 10, |s| s.contains("Age >1w") && s.contains("big.bin"));
     pty.send(b"Oj\r");
     pty.wait_screen(40, 10, |s| s.contains("Preview") && s.contains("[Scan]"));
+    // The preview also guards against Enter arriving before its first draw.
+    wait_for_scope_redraw(&mut pty);
     pty.send(b"\r");
     pty.wait_screen(40, 10, |s| {
         s.contains("Age >30d") && s.contains("hidden by filters")
@@ -193,6 +195,63 @@ fn age_fields_survive_resize_and_scope_changes_reset_search() {
     pty.wait_screen(40, 10, |s| {
         s.contains("Type to search") && !s.contains("Age >")
     });
+    pty.send(b"q");
+    assert_eq!(wait_exit(child).code(), Some(0));
+    pty.drain();
+    assert_restored(&pty, &before);
+}
+
+#[test]
+fn tree_and_entry_age_switch_on_a_terminal_without_changing_the_sort() {
+    let (_dir, home) = home();
+
+    for (path, seconds) in [
+        ("proj/src/main.rs", 3_000_000_000),
+        ("proj/src", 1_000_000),
+        ("proj/big.bin", 1_000_000),
+    ] {
+        File::open(home.join(path))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
+    }
+
+    let mut pty = Pty::open(100, 24);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let child = sweep(&home)
+        .args([
+            "explore",
+            "proj",
+            "--age-source",
+            "tree",
+            "--newer-than",
+            "7d",
+            "--sort",
+            "tree-modified",
+        ])
+        .stdin(pty.stdio())
+        .stdout(pty.stdio())
+        .stderr(pty.stdio())
+        .spawn()
+        .unwrap();
+
+    let tree = |s: &str| {
+        s.contains("Tree Age <7d")
+            && s.contains("sort tree modified ↓")
+            && s.contains("src/")
+            && s.contains("2065-01-24")
+            && !s.contains("big.bin")
+    };
+
+    pty.wait_screen(100, 24, tree);
+    pty.send(b"f\x1b[A\x1b[D\r");
+    pty.wait_screen(100, 24, |s| {
+        s.contains("Entry Age <7d")
+            && s.contains("sort tree modified ↓")
+            && s.contains("hidden by filters")
+    });
+    pty.send(b"f\x1b[A\x1b[C\r");
+    pty.wait_screen(100, 24, tree);
     pty.send(b"q");
     assert_eq!(wait_exit(child).code(), Some(0));
     pty.drain();
@@ -1203,6 +1262,7 @@ fn child_session(fs: &Arc<MemFs>, case: &str, slot: &Arc<TuiSlot>) -> i32 {
         min_size: 0,
         home: "/home/u".into(),
         age: Default::default(),
+        sort: Default::default(),
         theme: sweep::tui::Theme::Mono,
         platform: sweep::platform::Platform::Darwin,
     };
