@@ -1,0 +1,149 @@
+"""Offline controls. No test here starts a process or uses a native fixture."""
+from copy import deepcopy
+import json
+from statistics import median
+import unittest
+
+import protocol
+import summary
+
+
+def fixture():
+    rows = [{
+        "schema": 1, "reference": protocol.REFERENCE, "measured": "a" * 40,
+        "system": "Linux", "filesystem": "ext4", "mode": "full",
+        "workers": 2, "terminal": [120, 24], "shapes": {k: list(v) for k, v in protocol.SHAPES.items()},
+        "cpus": 4, "ram_bytes": 2**32, "tool": "/usr/bin/rm",
+        **{k: "b" * 64 for k in ("release_sha256", "test_sha256", "patch_sha256", "rm_sha256", "generator_sha256")},
+        **{k: "test" for k in ("architecture", "os", "vm", "kernel", "cargo", "rustc",
+                               "cpu", "python", "started", "tool_version")},
+    }]
+    for slot in protocol.plan():
+        files, dirs, survivors = protocol.SHAPES.get(slot["shape"], (12, 1, 1))
+        n = files + dirs
+        sweep = slot["leg"] == "sweep"
+        usage = {"landlock": 3, "user_us": 0, "system_us": 10, "rss_bytes": 2**20,
+                 "invocation_ns": 100000000 if sweep else 1000000,
+                 "fds": {"peak": 8, "samples": 1} if slot["kind"] == "fds" else None}
+        if not sweep and slot["kind"] == "control":
+            usage["tool_version"] = "rm (test)"
+        pty = {"confirmed": n, "selection_ns": 100, "review_ns": 100, "first_ns": 30,
+               "execution_ns": 4000000, "refresh_ns": 500000, "fresh_ns": 4500000,
+               "coalesced": False, "polls": 1}
+        rows.append({**slot, "load": [1, 2, 3], "started": "test", "measured": rows[0]["measured"],
+                     "usage": usage, "pty": pty if sweep else None,
+                     "verified": n, "survivors": survivors, "exit": 0, "control": True,
+                     "confined": True, "restored": True, "sentinel": True})
+    rows.append({"diagnostic_patch_sha256": "c" * 64})
+    for i in range(1, 4):
+        for shape, (files, dirs, _) in protocol.SHAPES.items():
+            rows.append({"shape": shape, "trial": i, "verified": files + dirs,
+                         "prepare_ns": 100, "executor_ns": 10000, "selection_ns": 100,
+                         "phases": {"files": files, "listings": 2 * dirs, "calls": files + dirs,
+                                    **{k: 1000 for k in protocol.PHASES + protocol.FILE_CHECKS},
+                                    "binding_ns": 6000}})
+    return rows + [{"complete": "test"}]
+
+
+class Summary(unittest.TestCase):
+    def setUp(self):
+        self.rows = fixture()
+        self.first = next(i for i, r in enumerate(self.rows) if r.get("kind") == "primary")
+
+    def test_valid_and_deterministic(self):
+        output = summary.render([self.rows])
+        self.assertEqual(output, summary.render([deepcopy(self.rows)]))
+        self.assertIn("mixed | 10134 | 6 | 4.00 (4.00–4.00)", output)
+        self.assertIn("mixed | 4.00 | 0.40 | — | — | 0.40 | 0.04 | 2.00", output)
+        self.assertIn("2,533,500", output)
+        self.assertIn("10,134,000", output)
+
+    def test_nested_mac_stat_not_counted_twice(self):
+        self.rows[0].update(system="Darwin", filesystem="apfs", tool="/bin/rm", architecture="arm64")
+        for row in self.rows[1:-1]:
+            if "phases" in row:
+                row["phases"]["first_stat_ns"] = 600
+            if "usage" in row:
+                row["usage"]["landlock"] = None
+                if row["shape"] == "links":
+                    row["verified"] = 12
+                    if row["pty"]:
+                        row["pty"]["confirmed"] = 12
+        output = summary.render([self.rows])
+        self.assertIn("mixed | 4.00 | 0.40 | 0.24 | 0.12 | 0.40 | 0.04 | 2.00", output)
+        self.assertIn("mixed | other | 0.001 (0.001–0.001) | 10.0", output)
+        self.rows[-2]["phases"]["first_stat_ns"] = 1001
+        with self.assertRaises(ValueError):
+            summary.validate(self.rows)
+
+    def test_pair_before_aggregation(self):
+        legs, _ = summary.validate(self.rows)
+        group = summary.pairs(legs, "mixed")
+        self.assertEqual([p[0]["order"] for p in group], ["rm", "sweep"] * 3)
+        for (a, b), t, r in zip(group, [5, 12, 6] * 2, [1, 3, 4] * 2):
+            a["pty"]["execution_ns"] = t * 10**6
+            a["pty"]["fresh_ns"] = t * 10**6 + 500000
+            b["usage"]["invocation_ns"] = r * 10**6
+        stats = [summary.comparison(pair) for pair in group]
+        self.assertEqual(median(t[2] for t in stats), 4)
+        # Both paired medians are 4. Ratio and difference of medians are 2 and 3.
+        self.assertEqual(median(t[3] for t in stats), 4)
+        self.assertEqual(stats[1][2], 4)
+        self.rows[3]["pty"].update(execution_ns=85000000, fresh_ns=85500000)
+        self.assertIn("4.00 (1.50–5.00) | 4.00 (2.00–9.00)", summary.render([self.rows]))
+
+    def test_missing_extra_duplicate_and_reordered_legs(self):
+        i = self.first
+        for replace in ([], [self.rows[i]] * 2, [self.rows[i+1]], [self.rows[i+2]]):
+            with self.assertRaises(ValueError):
+                summary.validate(self.rows[:i] + replace + self.rows[i+1:])
+        with self.assertRaises(ValueError):
+            json.loads('{"exit":1,"exit":0}', object_pairs_hook=summary.unique)
+
+    def test_bad_membership_or_controls(self):
+        for key, bad in (("shape", "wide"), ("verified", 10000), ("survivors", 2),
+                         ("measured", "1" * 40), ("pair", "mixed-primary-2"), ("exit", 1),
+                         ("sentinel", False), ("control", 1), ("confined", False),
+                         ("restored", False), ("order", "sweep"), ("load", [0, 0, float("nan")])):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                rows = deepcopy(self.rows)
+                rows[self.first][key] = bad
+                summary.validate(rows)
+
+    def test_impossible_times_or_receipt(self):
+        for key, bad in (("first_ns", 4000001), ("selection_ns", 0), ("review_ns", True),
+                         ("execution_ns", -1), ("fresh_ns", 4000000), ("confirmed", 100),
+                         ("coalesced", 0), ("polls", 0)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                rows = deepcopy(self.rows)
+                rows[self.first+1]["pty"][key] = bad
+                summary.validate(rows)
+        self.rows[self.first+1]["pty"].update(coalesced=True, refresh_ns=0, fresh_ns=4000000)
+        summary.validate(self.rows)
+
+    def test_reference_usage_and_sampling(self):
+        for key, bad in (("invocation_ns", 0), ("system_us", -1), ("rss_bytes", None),
+                         ("landlock", 2), ("landlock", 4), ("fds", {"peak": 1, "samples": 1})):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                rows = deepcopy(self.rows)
+                rows[self.first]["usage"][key] = bad
+                summary.validate(rows)
+
+    def test_profile_and_completeness(self):
+        for key, bad in (("listings", 1), ("files", 0), ("unlinkat_ns", 10000),
+                         ("binding_ns", 4999), ("paths_ns", -1), ("open_parent_ns", 3000)):
+            with self.assertRaises(ValueError):
+                rows = deepcopy(self.rows)
+                rows[-2]["phases"][key] = bad
+                summary.validate(rows)
+        with self.assertRaises(ValueError):
+            summary.validate(self.rows[:-1])
+        partial = self.rows[:self.first+1] + [{"failure": "first control failed"},
+                                             {"stopped": "mixed", "reason": "ValueError"}]
+        output = summary.render([partial])
+        self.assertIn("first control failed", output)
+        self.assertNotIn("entries/s", output)
+
+
+if __name__ == "__main__":
+    unittest.main()
