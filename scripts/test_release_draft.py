@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import patch
 
 import draft_smoke
+import homebrew_formula as formula
 from draft_smoke import CREATE, REPO, Simulation, pack, payload
 import release_archive as archive
 from release_archive import (LINUX_ARM64, LINUX_X86_64, MACOS, RECORD, SUMS, TARGETS, Failure,
@@ -58,7 +59,8 @@ class Release(unittest.TestCase):
         self.github = Simulation(TAG, REVISION)
         self.outputs = 0
 
-    def checksum_tool(self, directory):
+    @staticmethod
+    def checksum_tool(directory):
         """Python stands in for sha256sum."""
         rows = [line.split("  ") for line in (directory / SUMS).read_text().splitlines()]
         archive.require(all(sha256((directory / name).read_bytes()) == digest
@@ -90,7 +92,9 @@ class Release(unittest.TestCase):
 
     def record(self, target, data):
         (self.directory(target) / RECORD).write_bytes(data)
-        self.qualified[target.triple] = sha256(data)
+        pin = archive.read_record(data)["archive"]
+        proof = formula.install_proof(VERSION, REVISION, target, pin["size"], pin["sha256"])
+        self.qualified[target.triple] = sha256(data) + ":" + proof
 
     def assemble(self):
         self.outputs += 1
@@ -113,7 +117,8 @@ class Transfer(Release):
             transfer.stage(source, dest, self.path(target).name, cert)
             expected = {RECORD} if cert is None else {RECORD, transfer.ENVELOPE}
             self.assertEqual(set(os.listdir(dest)), expected)
-            self.assertEqual(sha256((dest / RECORD).read_bytes()), self.qualified[target.triple])
+            self.assertEqual(sha256((dest / RECORD).read_bytes()),
+                             self.qualified[target.triple].partition(":")[0])
         return uploads
 
     def test_public_rehearsal_checks_only_records_before_assembling_fixtures(self):
@@ -255,6 +260,14 @@ class Assembly(Release):
                             lambda: damage(self.path(target)))
                 self.reject(f"record differs from the package job ({target.triple})",
                             lambda: damage(self.directory(target) / RECORD))
+
+    def test_original_record_alone_or_a_different_install_cannot_qualify_a_stable_archive(self):
+        for target in TARGETS:
+            triple = target.triple
+            digest, proof = self.qualified[triple].split(":")
+            for wrong in (digest, digest + ":" + "0" * 64, digest + ":" + proof[::-1]):
+                self.qualified[triple] = wrong
+                self.reject(f"missing or mismatched Homebrew qualification ({triple})")
 
     def test_an_artifact_cannot_vouch_for_itself(self):
         """New bytes with a matching new record still miss the job's output."""
@@ -567,7 +580,8 @@ class Command(Release):
         summary = self.temp / "summary"
         summary.write_text("")
         env = {"GITHUB_REPOSITORY": REPO, "GITHUB_REF_NAME": TAG, "GITHUB_REF": f"refs/tags/{TAG}",
-               "QUALIFIED": json.dumps(self.qualified), "GITHUB_STEP_SUMMARY": str(summary), **env}
+               "QUALIFIED": json.dumps(self.qualified), "GITHUB_STEP_SUMMARY": str(summary),
+               "GITHUB_OUTPUT": str(self.temp / "step-output"), **env}
         self.outputs += 1
         output = self.temp / f"command-{self.outputs}"
         args = ["release_draft", "--artifacts", str(self.artifacts), "--output", str(output),
@@ -608,6 +622,10 @@ class Command(Release):
         draft, = self.github.releases
         self.assertEqual({asset["name"]: asset["digest"].removeprefix("sha256:")
                           for asset in draft["assets"]}, expected)
+        published = self.github.publish()
+        with patch.object(release_homebrew, "api", draft_smoke.homebrew_api(published, REVISION, VERSION)):
+            receipt = release_homebrew.published(TAG, event=False).receipt
+        self.assertEqual((self.temp / "step-output").read_text(), f"receipt={receipt}\n")
 
     def test_the_draft_holds_the_attested_bytes(self):
         _, _, attested = self.step(self.github, "--assemble")
@@ -703,6 +721,21 @@ class Command(Release):
                 self.assertIn("Inspect", out)
                 self.assertNotRegex(out, "nothing to remove|DELETE|did not attempt")
 
+    def test_no_receipt_if_asset_ids_cannot_be_confirmed(self):
+        class BrokenIDs(Simulation):
+            def create(self, *args):
+                result = super().create(*args)
+                self.releases[0]["assets"][0]["id"] = self.bad_id
+                return result
+
+        for value in (True, 0, None, "5002", 5002):
+            github = BrokenIDs(TAG, REVISION)
+            github.bad_id = value
+            status, message = self.main(github)
+            self.assertEqual((status, len(github.writes)), (1, 1))
+            self.assertIn("could not confirm draft asset IDs", message)
+            self.assertFalse((self.temp / "step-output").exists())
+
 
 class Homebrew(Release):
     """The draft's own metadata, once published, is what Homebrew accepts."""
@@ -718,8 +751,8 @@ class Homebrew(Release):
     def test_assembled_release_passes_validation_in_any_order(self):
         self.draft()
         release = self.published()
+        release_homebrew.verify(self.temp / "release-1", release)
         for target in TARGETS:
-            release_homebrew.verify(self.temp / "release-1", release, target)
             name = archive.archive_name(VERSION, target)
             self.assertEqual(release.digests[name], sha256(self.path(target).read_bytes()))
             self.assertIn(name.encode(), release.ruby)
@@ -736,9 +769,8 @@ class Homebrew(Release):
             changed = self.published(change)
             with self.subTest(asset=index):
                 self.assertNotEqual(changed.proof(REVISION), proof)
-                for target in TARGETS:
-                    with self.assertRaises(Failure):
-                        release_homebrew.verify(self.temp / "release-1", changed, target)
+                with self.assertRaises(Failure):
+                    release_homebrew.verify(self.temp / "release-1", changed)
 
     def test_rehearsal_uses_the_production_path(self):
         self.enterContext(patch.object(draft_smoke.release_draft, "NOTES", release_draft.NOTES))

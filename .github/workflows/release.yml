@@ -94,6 +94,7 @@ jobs:
         with:
           subject-path: ${{ runner.temp }}/attested/*
       - name: Verify the three packages again and create one draft of the attested bytes
+        id: upload
         env:
           GH_TOKEN: ${{ github.token }}
           QUALIFIED: ${{ needs.qualify.outputs.qualified }}
@@ -101,3 +102,9 @@ jobs:
           python3 -B scripts/release_draft.py
           --artifacts "$RUNNER_TEMP/artifacts" --output "$RUNNER_TEMP/release"
           --attested "$RUNNER_TEMP/attested"
+      # Persist the confirmed release and asset IDs in this attempt's job
+      # history. An earlier attestation alone cannot identify the upload.
+      - name: Confirm draft ${{ steps.upload.outputs.receipt }}
+        env:
+          RECEIPT: ${{ steps.upload.outputs.receipt }}
+        run: test -n "$RECEIPT"

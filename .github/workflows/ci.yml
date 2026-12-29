@@ -33,6 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: read
+      attestations: read
       contents: read
       pull-requests: read
     outputs:

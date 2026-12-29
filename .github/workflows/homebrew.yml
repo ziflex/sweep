@@ -24,98 +24,51 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Fixes one main revision, release and formula for every platform below.
-  # Matrix jobs overwrite each other's outputs, so they pass none on.
-  resolve:
+  propose:
     if: >-
       github.repository == 'ziflex/sweep' &&
       ((github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease) ||
        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-latest
-    outputs:
-      main_sha: ${{ steps.source.outputs.commit }}
-      proof: ${{ steps.release.outputs.proof }}
+    permissions:
+      actions: read
+      attestations: read
+      contents: write
+      pull-requests: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         id: source
         with:
           ref: refs/heads/main
+          fetch-depth: 0
           persist-credentials: false
       - name: Identify the published release and its formula
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B scripts/release_homebrew.py --resolve
-      - &retry
-        name: Explain how to retry Homebrew validation
-        if: failure()
-        shell: bash
-        run: |
-          if [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            {
-              echo 'For a transient runner or proposal failure with unchanged inputs, choose **Re-run failed jobs**.'
-              echo 'Before branch creation, choose **Re-run all jobs** if earlier tests cannot be verified.'
-              echo 'An existing branch pins its original evidence. If that cannot be verified, stop for maintainer review.'
-              echo "If tooling changed, check any existing branch first, then start a new run from updated main with \`gh workflow run homebrew.yml --repo ziflex/sweep --ref main -f tag=$RELEASE_TAG\`."
-            } | tee -a "$GITHUB_STEP_SUMMARY"
-          fi
-
-  validate:
-    needs: resolve
-    # homebrew_pr.py requires each of these names exactly once per run attempt.
-    name: validate (${{ matrix.target }})
-    runs-on: ${{ matrix.runner }}
-    # Read-only. The second scope lets the verifier read build provenance.
-    permissions:
-      attestations: read
-      contents: read
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      # The same runners as package.yml.
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            runner: macos-latest
-          - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-26.04-arm
-    env:
-      TARGET: ${{ matrix.target }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: ${{ needs.resolve.outputs.main_sha }}
-          persist-credentials: false
-      - name: Verify the published package and generate the formula
+      # Review checks this completed step independently of the proposal's
+      # outcome. No build, Homebrew install or execution of downloaded code.
+      - name: Verify public assets ${{ steps.release.outputs.proof }}
+        id: public
         env:
           GH_TOKEN: ${{ github.token }}
-          RESOLVED_PROOF: ${{ needs.resolve.outputs.proof }}
-        run: python3 -B scripts/release_homebrew.py --prepare "$RUNNER_TEMP/package" --target "$TARGET"
-      # The proposal and PR check trace copied results to this step in the
-      # attempt that installed the formula.
-      # Homebrew runs here without any token.
-      - name: Test formula ${{ matrix.target }} ${{ needs.resolve.outputs.proof }}
-        run: python3 -B scripts/homebrew_smoke.py --package "$RUNNER_TEMP/package" --target "$TARGET"
-      - *retry
-
-  propose:
-    needs: [resolve, validate]
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: write
-      pull-requests: write
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: ${{ needs.resolve.outputs.main_sha }}
-          fetch-depth: 0
-          persist-credentials: false
+          RESOLVED_PROOF: ${{ steps.release.outputs.proof }}
+        run: python3 -B scripts/release_homebrew.py --verify
       - name: Recheck release and propose only Formula/sweep.rb for maintainer review
         env:
           GH_TOKEN: ${{ github.token }}
-          VALIDATED_PROOF: ${{ needs.resolve.outputs.proof }}
+          VALIDATED_PROOF: ${{ steps.release.outputs.proof }}
+          ATTESTED: ${{ steps.public.outputs.attested }}
         run: python3 -B scripts/homebrew_pr.py --propose
-      - *retry
+      - name: Explain how to retry a proposal
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo 'Check the published release, original Release jobs and proposal branch.'
+            echo 'For a transient error or denied PR after permissions are restored, retry this Ubuntu job.'
+            echo 'It verifies all four files again and reuses an intact signed branch. No native installs run.'
+            echo 'Missing history, changed tooling or a legacy tag requires maintainer review. Leave the branch intact.'
+            echo 'See [Homebrew recovery](https://github.com/ziflex/sweep/blob/main/docs/release-build.md#recovery-and-verification).'
+          } | tee -a "$GITHUB_STEP_SUMMARY"

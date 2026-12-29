@@ -165,8 +165,7 @@ def rehearse(artifacts, output, qualified):
         api = homebrew_api(dict(published, assets=assets), revision, version)
         with patch.object(release_homebrew, "api", api):
             checked = release_homebrew.published(assembly.tag, event=False)
-        for target in TARGETS:
-            release_homebrew.verify(output, checked, target)
+        release_homebrew.verify(output, checked)
         proofs.add(checked.proof(revision))
     require(len(proofs) == 1, "asset order changed the proof")
     print("Homebrew validation accepts all three archives with the assets in any order · "
@@ -198,7 +197,9 @@ def rehearse_records(records, output, qualified):
                 {name: (len(raw), sha256(raw)) for name, raw in members.items()},
                 {"Tested": "synthetic fixture"})
             (directory / archive.RECORD).write_bytes(data)
-            digests[target.triple] = sha256(data)
+            # Only this private simulation uses fixture identities. The job
+            # forwards the original native outputs after the simulation.
+            _, digests[target.triple] = release_draft.qualification(data, target, version, revision)
         rehearse(fixtures, output, digests)
 
 
