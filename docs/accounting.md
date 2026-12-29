@@ -225,8 +225,12 @@ to `unique_bytes` and show `duplicate_link` in `sweep files`.
   directories. For a multiply linked FIFO the Darwin provider identifies
   the actual directory entry in a verified parent. Exact bytes take
   precedence. Case and [normalization aliases](https://developer.apple.com/library/archive/documentation/FileManagement/Conceptual/APFS_Guide/FAQ/FAQ.html)
-  need one unambiguous match among the names of that inode. The
-  [Darwin tests](../src/execute/fixtures.rs) check duplicate and covered
+  need one unambiguous match among the names of that inode. Only a scan
+  performs this extra directory read. `Engine::resolve` retains the
+  requested component. If the scan can stat a known name but cannot read
+  the directory, it keeps the `other` row and reported link count with
+  the requested spelling. That observation cannot authorize removal.
+  The [Darwin tests](../src/execute/fixtures.rs) check duplicate and covered
   roots without adding extra paths to the link count. Only the exact
   reviewed name can pass the [manual check](execution.md#named-pipes).
   [Shared native tests](../tests/support/pipes.rs) cover a case-only

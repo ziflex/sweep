@@ -396,8 +396,11 @@ report::units::tests::rfc3339_matches_reference_over_the_range
 A listing-poll Decide when the scan coordinator polls for a listing: failed polls double the waits skipped up to a bound, a success resets them, and a listing that is already there changes nothing.
 scanner::coordinator::tests::failed_polls_back_off_until_one_succeeds
 
-native root-chain The real Engine reads the realtime clock, unavailable in isolation. The scan records reported epoch ancestors and gates a replacement between root resolution and listing. Epoch and conflicting FIFO evidence run under Miri in execute::tests. Keep native and ASan runs.
+native root-chain The real Engine reads the realtime clock, unavailable in isolation. The scan records reported epoch ancestors, checks excluded names and gates a replacement or disappearance between root resolution and listing. Epoch and conflicting FIFO evidence run under Miri in execute::tests. Keep native and ASan runs.
+execute::tests::a_missing_fifo_root_stays_in_the_report_but_blocks_review
 execute::tests::a_nested_root_cannot_borrow_fifo_evidence_across_replacement
+execute::tests::a_replaced_fifo_root_cannot_clear_its_surviving_link
+execute::tests::an_excluded_fifo_name_still_requires_a_link
 scanner::coordinator::tests::roots_record_which_ancestors_reported_the_epoch
 
 A glob Exercise path and name matching across invalid UTF-8, classes and malformed patterns.

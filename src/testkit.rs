@@ -833,10 +833,14 @@ impl Provider for MemFs {
     const POLL_LISTINGS: bool = true;
 
     fn resolve_root(&self, path: &Path) -> Result<Resolved, FsError> {
-        self.resolve_root_for_scan(path).map(|r| r.root)
+        self.resolve_root_for_scan(path, &|| false).map(|r| r.root)
     }
 
-    fn resolve_root_for_scan(&self, path: &Path) -> Result<RootObservation, FsError> {
+    fn resolve_root_for_scan(
+        &self,
+        path: &Path,
+        _stale: &dyn Fn() -> bool,
+    ) -> Result<RootObservation, FsError> {
         #[cfg(test)]
         self.stats.reads.fetch_add(1, Ordering::SeqCst);
         let raw = bytes(path);
@@ -899,6 +903,7 @@ impl Provider for MemFs {
         let nodes = self.nodes();
 
         Ok(RootObservation {
+            displaced: None,
             root: Resolved {
                 path: PathBuf::from(OsString::from_vec(canon)),
                 meta: nodes[idx].meta,

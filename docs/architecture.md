@@ -272,12 +272,14 @@ the requested name.
    `duplicate`. Examples include APFS case and normalization aliases and
    directory firmlinks. Distinct hard links are not duplicates. On APFS
    `realpath` can [return a sibling's spelling](accounting.md#hard-links-and-file-identity)
-   for a multiply linked FIFO. To establish its namespace key, stream
-   the verified parent's entries, prefer an exact byte match and otherwise
-   require one equivalent name with the same inode. Recheck no-follow
-   metadata and the parent stamp. Ambiguity fails root resolution.
-   This extra parent read keeps constant space in the number of entries.
-   It never changes the final spelling used by a standalone root.
+   for a multiply linked FIFO. During a scan, stream the verified parent's
+   entries, prefer an exact byte match and otherwise require one equivalent
+   name with the same inode. Recheck no-follow metadata and the parent
+   stamp. Ambiguity fails root resolution. This extra parent read uses
+   constant space in the number of entries and checks cancellation between
+   reads. If listing is denied, retain the successful stat with the
+   requested spelling and withhold removal evidence. Standalone roots
+   keep their requested path. `Engine::resolve` never lists the parent.
 3. A root whose ancestor (found by `lstat`ing the resolved path's ancestors)
    has the traversal identity of another root is **nested**: it is not
    traversed again. A nested directory root is bound (`covered`) to the
@@ -285,7 +287,7 @@ the requested name.
    root is bound to the entry with its stored name in the listing of its
    parent directory — never to another hard link of the same file. There is
    **no fuzzy name matching**: the stored name is exact bytes, and the
-   lookup is one hash probe per directory that has nested file roots.
+   lookup uses the parent identity and the entry's raw bytes.
 4. Nested roots the covering scan never entered (inside an excluded, other-
    filesystem, unreadable or changed location, or a file renamed away during
    the scan) are scanned as their own tree once the covering traversal is
@@ -553,8 +555,9 @@ can supply missing fields for an incomplete record. Conflicting successful
 observations leave the entry ineligible. When a later batch triggers a
 whole-directory rewind, compare the second observation of an emitted name
 with its original row. A failed or missing recheck withholds pipe evidence
-without duplicating the row. A directory listing hint cannot
-supply this evidence. Darwin stat and Linux `statx` check `S_IFIFO` in the
+without duplicating the row. Revisited names count toward the reader's
+batch limit so that cancellation stays bounded. A directory listing hint
+cannot supply this evidence. Darwin stat and Linux `statx` check `S_IFIFO` in the
 same no-follow observation as the metadata. Linux also checks the returned
 type and comparison bits. See [manual removal](execution.md#named-pipes).
 
@@ -1111,11 +1114,16 @@ pointer nodes):
   Existing providers default to no pipe evidence. Public `Kind::Other`,
   permission bits, JSON v1, allocation keys and byte totals stay the same.
   Check requested names against listings before applying exclusions or
-  coalescing roots. During allocation, check matching pipe observations
-  for consistent metadata and link counts. Skipped observations can
-  contradict a pipe but add no paths or bytes to its group. Access time
-  alone can change during a read. Mark reconciliation and provisional views
-  keep the distinction, including for a surviving hard link.
+  coalescing roots. A complete parent listing that omits a requested pipe
+  contradicts its earlier lookup. Keep conflicting identities from covered
+  roots and reader fallbacks until the allocation pass so a surviving
+  link cannot lose that evidence. Check matching observations for consistent
+  metadata and link counts. Each distinct excluded name still requires a
+  link. A placeholder for a separately seeded root represents the same
+  name, and a mount can be an alias. Skipped and discarded observations
+  add no paths or bytes to the public group. Access time alone can change
+  during a read. Mark reconciliation and provisional views keep the
+  distinction, including for a surviving hard link.
 * Names: one byte arena of raw bytes (never assumed UTF-8). A tree root's
   name is its absolute path; paths are rebuilt by walking parents.
 * For a root with complete, matching ancestry, one existing flag bit

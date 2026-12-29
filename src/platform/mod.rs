@@ -429,6 +429,8 @@ pub struct RootObservation {
     pub(crate) root: Resolved,
     pub(crate) parent_mount: Option<u64>,
     pub(crate) pipe: PipeEvidence,
+    /// Identity of a contrary follow-up observation not in the public row.
+    pub(crate) displaced: Option<(FileId, i64)>,
 }
 
 /// One directory entry. `name` indexes [`Listing::names`].
@@ -449,6 +451,8 @@ pub struct Listing {
     names: Vec<u8>,
     entries: Vec<RawEntry>,
     pipe_hint: bool,
+    /// As for roots, a discarded observation can still contradict a peer.
+    pub(crate) displaced: Vec<(FileId, i64)>,
 }
 
 impl Listing {
@@ -487,6 +491,7 @@ impl Listing {
     pub fn clear(&mut self) {
         self.names.clear();
         self.entries.clear();
+        self.displaced.clear();
         self.pipe_hint = false;
     }
 
@@ -534,18 +539,43 @@ impl Listing {
         name: &[u8],
         root: &Meta,
         pipe: PipeEvidence,
+        complete: bool,
     ) -> PipeEvidence {
-        let Ok(i) = self.entries.binary_search_by(|e| self.name(e).cmp(name)) else {
-            return pipe;
-        };
-        let entry = &mut self.entries[i];
-        entry.pipe = pipe.reconcile(root, entry.pipe, &entry.meta);
-        entry.pipe
+        let first = self.entries.partition_point(|e| self.name(e) < name);
+        let count = self.entries[first..]
+            .iter()
+            .take_while(|e| self.name(e) == name)
+            .count();
+        let rows = &mut self.entries[first..first + count];
+
+        match rows {
+            // Absence from a complete listing contradicts the earlier
+            // lookup. An unread part of a directory proves no such thing.
+            [] if complete && pipe == PipeEvidence::Fifo => PipeEvidence::Unverified,
+            [] => pipe,
+            [entry] => {
+                entry.pipe = pipe.reconcile(root, entry.pipe, &entry.meta);
+                entry.pipe
+            }
+            // Multiple generic rows can also contradict a requested pipe.
+            _ if pipe != PipeEvidence::None
+                || rows.iter().any(|r| r.pipe != PipeEvidence::None) =>
+            {
+                for row in rows {
+                    row.pipe = PipeEvidence::Unverified;
+                }
+
+                PipeEvidence::Unverified
+            }
+            _ => PipeEvidence::None,
+        }
     }
 
     /// Bytes held (for memory accounting).
     pub fn heap_bytes(&self) -> usize {
-        self.names.capacity() + self.entries.capacity() * std::mem::size_of::<RawEntry>()
+        self.names.capacity()
+            + self.entries.capacity() * std::mem::size_of::<RawEntry>()
+            + self.displaced.capacity() * std::mem::size_of::<(FileId, i64)>()
     }
 }
 
@@ -574,15 +604,21 @@ pub trait Provider: Send + Sync + 'static {
     }
 
     /// Preserve evidence from the same no-follow lookup. Default providers
-    /// cannot promote a generic special entry to a named pipe.
+    /// cannot promote a generic special entry to a named pipe. A provider
+    /// that reads a directory for a scan-only check must poll `stale`.
     #[doc(hidden)]
-    fn resolve_root_for_scan(&self, path: &Path) -> Result<RootObservation, FsError> {
+    fn resolve_root_for_scan(
+        &self,
+        path: &Path,
+        _stale: &dyn Fn() -> bool,
+    ) -> Result<RootObservation, FsError> {
         let (root, parent_mount) = self.resolve_root_with_mount(path)?;
 
         Ok(RootObservation {
             root,
             parent_mount,
             pipe: PipeEvidence::None,
+            displaced: None,
         })
     }
 
@@ -616,8 +652,12 @@ impl<P: Provider> Provider for std::sync::Arc<P> {
         (**self).resolve_root_with_mount(path)
     }
 
-    fn resolve_root_for_scan(&self, path: &Path) -> Result<RootObservation, FsError> {
-        (**self).resolve_root_for_scan(path)
+    fn resolve_root_for_scan(
+        &self,
+        path: &Path,
+        stale: &dyn Fn() -> bool,
+    ) -> Result<RootObservation, FsError> {
+        (**self).resolve_root_for_scan(path, stale)
     }
 
     fn lstat(&self, path: &Path) -> Result<Meta, FsError> {
@@ -830,6 +870,18 @@ mod tests {
         assert_eq!(listing.entries()[0].pipe, Unverified);
         assert_eq!(listing.entries()[1].pipe, Unverified);
         assert_eq!(listing.entries()[2].pipe, Fifo);
+
+        listing.clear();
+        assert_eq!(listing.reconcile_root(b"p", &pipe, Fifo, false), Fifo);
+        assert_eq!(listing.reconcile_root(b"p", &pipe, Fifo, true), Unverified);
+
+        for _ in 0..2 {
+            listing.push(b"p", pipe, None);
+        }
+
+        listing.sort_by_name();
+        assert_eq!(listing.reconcile_root(b"p", &pipe, Fifo, true), Unverified);
+        assert!(listing.entries().iter().all(|r| r.pipe == Unverified));
     }
 
     #[test]

@@ -6,7 +6,7 @@ use super::builder::{
 };
 use super::{Issue, NodeId, RootRecord, RootStatus, State, Stats};
 use crate::platform::{FileId, Kind, PipeEvidence};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::num::NonZeroU64;
 use std::os::unix::ffi::OsStrExt;
@@ -245,6 +245,8 @@ impl ScanResult {
             root_parent_epochs,
             boundary_hint,
             pipe_hint,
+            displaced,
+            pipe_placeholders,
             ..
         } = b;
         // Boundaries need a mount flag, an `other_filesystem` entry or a
@@ -288,6 +290,19 @@ impl ScanResult {
             let r = &mut nodes[n as usize];
             r.flags &= !F_COUNTED;
 
+            // A discarded observation cannot contribute a path. It can
+            // still refute the evidence on the only surviving name, even
+            // if its birth time was unavailable.
+            if !displaced.is_empty() && r.flags & F_HAS_META != 0 && r.kind() != Kind::Dir {
+                let id = FileId {
+                    dev: devs[r.dev as usize],
+                    ino: r.ino,
+                };
+                if displaced.contains(&(id, r.btime)) || displaced.contains(&(id, 0)) {
+                    r.invalidate_pipe();
+                }
+            }
+
             if !r.contributes() {
                 if pipe_hint && r.kind() != Kind::Dir && r.flags & F_HAS_META != 0 {
                     ids.push((r.dev, r.ino, r.btime, pos as u32));
@@ -304,7 +319,7 @@ impl ScanResult {
         ids.sort_unstable();
 
         if pipe_hint {
-            check_pipe_peers(&mut nodes, &order, &ids);
+            check_pipe_peers(&mut nodes, &order, &ids, &pipe_placeholders);
 
             if skipped_peers {
                 ids.retain(|p| nodes[order[p.3 as usize] as usize].contributes());
@@ -762,9 +777,14 @@ impl ScanResult {
 }
 
 // The sorted observations include skipped entries for this check alone.
-// A duplicate placeholder may describe the same name, so it corroborates
-// the metadata but never counts as another link.
-fn check_pipe_peers(nodes: &mut [NodeRecord], order: &[u32], ids: &[AllocationPosition]) {
+// A distinct excluded name still requires a link. Matching placeholders
+// corroborate a separately seeded root. A mount can be an alias.
+fn check_pipe_peers(
+    nodes: &mut [NodeRecord],
+    order: &[u32],
+    ids: &[AllocationPosition],
+    placeholders: &HashSet<NodeId>,
+) {
     for inode in ids.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
         if inode.len() < 2 {
             continue;
@@ -783,7 +803,16 @@ fn check_pipe_peers(nodes: &mut [NodeRecord], order: &[u32], ids: &[AllocationPo
             }
 
             let first = &nodes[order[peers[0].3 as usize] as usize];
-            let paths = indices.clone().filter(|&i| nodes[i].contributes()).count();
+            let paths = indices
+                .clone()
+                .filter(|&i| {
+                    let n = &nodes[i];
+                    n.contributes()
+                        || (n.state() == State::Excluded
+                            && !is_fs_boundary(nodes, n)
+                            && !placeholders.contains(&NodeId(i as u32)))
+                })
+                .count();
             let consistent = !weak
                 && paths <= first.nlink as usize
                 && indices.clone().all(|i| {

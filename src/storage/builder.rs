@@ -13,8 +13,8 @@
 
 use super::result::{ScanInfo, ScanResult};
 use super::{Issue, NodeId, RootRecord, State};
-use crate::platform::{Kind, Meta, PipeEvidence};
-use std::collections::HashMap;
+use crate::platform::{FileId, Kind, Meta, PipeEvidence};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 pub(crate) const NONE: u32 = u32::MAX;
@@ -147,6 +147,11 @@ pub struct ScanBuilder {
     pub(crate) boundary_hint: bool,
     /// Only scans with a pipe observation need to check its allocation peers.
     pub(crate) pipe_hint: bool,
+    /// Conflicting observations lost to root coalescence or reader fallback.
+    /// Neither these nor excluded placeholders add paths to the public group.
+    pub(crate) displaced: HashSet<(FileId, i64)>,
+    /// Excluded names also represented by separately requested roots.
+    pub(crate) pipe_placeholders: HashSet<NodeId>,
 }
 
 impl ScanBuilder {

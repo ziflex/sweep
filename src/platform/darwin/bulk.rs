@@ -211,7 +211,8 @@ enum Mode<S: Source> {
         reader: S::Fallback,
         /// Recover the original observation when stat revisits its name.
         seen: HashMap<Vec<u8>, (usize, PipeEvidence)>,
-        scratch: Listing,
+        // Allocate the second listing only on an actual rewind.
+        scratch: Box<Listing>,
     },
     /// A fallback could not be set up; the error has been returned.
     Failed,
@@ -340,7 +341,7 @@ impl<S: Source> BulkDir<S> {
         self.mode = Mode::Fallback {
             reader,
             seen,
-            scratch: Listing::default(),
+            scratch: Box::default(),
         };
         Ok(())
     }
@@ -377,13 +378,21 @@ impl<S: Source> BulkDir<S> {
                                 .ok_or_else(FsError::identity_changed)?;
                             *pipe = pipe.reconcile(&prior.meta, e.pipe, &e.meta);
                             prior.pipe = *pipe;
+                            if *pipe == PipeEvidence::Unverified {
+                                out.pipe_hint = true;
+                                if e.error.is_none() && e.meta.kind != Kind::Dir {
+                                    out.displaced.push((e.meta.id(), e.meta.btime));
+                                }
+                            }
                         } else {
                             out.push_observed(name, e.meta, e.error, e.pipe);
-                            n += 1;
                         }
                     }
+
+                    // Revisited names also consume the batch budget. Return
+                    // to the worker for its cancellation check.
                     match more {
-                        Ok(true) => continue,
+                        Ok(true) => return Ok(true),
                         Ok(false) => {
                             self.done = true;
                             return Ok(false);
@@ -426,6 +435,15 @@ impl<S: Source> BulkDir<S> {
                 }
 
                 let (meta, err, pipe) = self.accept(src, e, *pipe);
+                let identity = attrbuf::ATTR_CMN_DEVID | attrbuf::ATTR_CMN_FILEID;
+
+                if pipe == PipeEvidence::Unverified
+                    && e.returned[0] & identity == identity
+                    && e.meta.kind != Kind::Dir
+                {
+                    out.displaced.push((e.meta.id(), e.meta.btime));
+                }
+
                 batch.push((e.name.to_vec(), meta, err, pipe));
             }
             batch.reverse(); // `pending` is popped from the back
@@ -633,6 +651,24 @@ mod tests {
             edit(&mut conflict);
             assert_eq!(examine(conflict, true).pipe, PipeEvidence::Unverified);
         }
+
+        // The fallback row now owns the public accounting. The original
+        // identity must still block an otherwise uncontradicted peer.
+        let replaced = Meta { ino: 11, ..meta };
+        let (mut out, err) = drain(
+            Fake {
+                fills: [Ok(vec![partial])].into(),
+                stats: vec![(spec.name.clone(), Ok(replaced))],
+                stat_fifo: true,
+                ..Fake::default()
+            },
+            1,
+        );
+        assert_eq!(err, None);
+        assert_eq!(out.entries()[0].meta, replaced);
+        assert_eq!(out.displaced, [(meta.id(), meta.btime)]);
+        out.clear();
+        assert!(out.displaced.is_empty());
 
         let mut missing = spec.clone();
         missing.cmn &= !a::ATTR_CMN_OBJTYPE;
@@ -956,7 +992,38 @@ mod tests {
             assert_eq!(e.meta, original);
             assert_eq!(e.error, None);
             assert_eq!(e.pipe, expected);
+            let discarded: Vec<_> = observed
+                .and_then(Result::ok)
+                .filter(|_| expected == Unverified)
+                .map(|m| (m.id(), m.btime))
+                .into_iter()
+                .collect();
+            assert_eq!(l.displaced, discarded);
         }
+    }
+
+    #[test]
+    fn rewind_yields_between_batches_of_repeated_names() {
+        let src = Fake {
+            fills: [Ok(files(&["a", "b"])), Err(libc::ENOTSUP)].into(),
+            fallback: Some(listed(&["a", "b", "c"])),
+            ..Fake::default()
+        };
+        let mut reader = BulkDir::with_source(src, Vec::new());
+        let mut listing = Listing::default();
+        assert!(reader.read_batch(&mut listing, 2).unwrap());
+
+        for read in [1, 2] {
+            assert!(reader.read_batch(&mut listing, 1).unwrap());
+            assert_eq!(listing.len(), 2);
+            let Mode::Fallback { reader, .. } = &reader.mode else {
+                panic!("expected a rewind")
+            };
+            assert_eq!(reader.read, read);
+        }
+
+        assert!(!reader.read_batch(&mut listing, 2).unwrap());
+        assert_eq!(listing.len(), 3);
     }
 
     #[test]

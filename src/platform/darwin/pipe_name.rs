@@ -4,31 +4,57 @@
 //! the exact bytes of the reviewed name in its verified parent.
 
 use super::{
-    FileId, FsError, Meta, PipeEvidence, SysOp, errno_of, fstatat_name, meta_from_stat,
-    verified_directory,
+    FsError, Meta, PipeEvidence, RootObservation, SysOp, corroborate_name, errno_of, fstatat_name,
+    meta_from_stat, verified_directory,
 };
 use rustix::fs::{self, Dir};
 use std::ffi::{c_long, c_ulong, c_void};
 use std::ptr;
 
-pub(super) fn stored(
-    directory: &std::path::Path,
-    expected: FileId,
-    requested: &[u8],
-    meta: &Meta,
-    pipe: &mut PipeEvidence,
-) -> Result<Vec<u8>, FsError> {
+pub(super) fn verify(
+    observation: &mut RootObservation,
+    stale: &dyn Fn() -> bool,
+) -> Result<(), FsError> {
+    let name = match stored(&observation.root, stale) {
+        Ok(name) => Some(name),
+        // A changed parent or ambiguous match cannot identify a namespace
+        // entry. Never guess which link should absorb another requested root.
+        Err(e) if e == FsError::identity_changed() => return Err(e),
+        // Failure to enumerate must not turn a successful stat into a
+        // missing public row. It still withholds permission to remove.
+        Err(_) => None,
+    };
+
+    corroborate_name(observation, name);
+    Ok(())
+}
+
+fn stored(
+    root: &super::Resolved,
+    stale: &dyn Fn() -> bool,
+) -> Result<(Vec<u8>, Meta, PipeEvidence), FsError> {
+    let unavailable = || FsError::os(SysOp::Readdir, libc::ENOENT);
+    let directory = root.path.parent().ok_or_else(unavailable)?;
+    let expected = root.parent.ok_or_else(unavailable)?;
+    let requested = root.name.as_deref().ok_or_else(unavailable)?;
     let (fd, before) = verified_directory(directory, expected)?;
     let read_error = |e| FsError::os(SysOp::Readdir, errno_of(e));
     let mut dir = Dir::new(fd).map_err(read_error)?;
     let mut candidate = None;
     let mut ambiguous = false;
 
-    while let Some(item) = dir.read() {
+    loop {
+        if stale() {
+            return Err(FsError::os(SysOp::Readdir, libc::EINTR));
+        }
+
+        let Some(item) = dir.read() else {
+            break;
+        };
         let entry = item.map_err(read_error)?;
         let name = entry.file_name().to_bytes();
 
-        if entry.ino() != meta.ino {
+        if entry.ino() != root.meta.ino {
             continue;
         }
 
@@ -46,9 +72,11 @@ pub(super) fn stored(
         }
     }
 
-    let name = candidate
-        .filter(|_| !ambiguous)
-        .ok_or_else(FsError::identity_changed)?;
+    if ambiguous {
+        return Err(FsError::identity_changed());
+    }
+
+    let name = candidate.ok_or_else(unavailable)?;
     let fd = dir.fd().map_err(read_error)?;
     let (again, evidence) = fstatat_name(fd, &name)?;
     let after = fs::fstat(fd).map_err(|e| FsError::os(SysOp::Fstat, errno_of(e)))?;
@@ -57,8 +85,7 @@ pub(super) fn stored(
         return Err(FsError::identity_changed());
     }
 
-    *pipe = pipe.reconcile(meta, evidence, &again);
-    Ok(name)
+    Ok((name, again, evidence))
 }
 
 // The original no-follow lookup already resolved the requested bytes.

@@ -446,6 +446,7 @@ impl<'a> Coordinator<'a> {
                 r.answered = true;
                 match result {
                     Ok(observation) => {
+                        self.b.displaced.extend(observation.displaced);
                         r.resolved = Some(observation.root);
                         r.pipe = observation.pipe;
                     }
@@ -731,18 +732,29 @@ impl<'a> Coordinator<'a> {
         if let Some(mount) = mount {
             self.b.directory_mounts.push((node, mount));
         }
+
+        if !listing.displaced.is_empty() {
+            self.b
+                .displaced
+                .extend(std::mem::take(&mut listing.displaced));
+        }
+
         listing.sort_by_name();
 
         // A skipped row still observes the name. Check it even if we will
         // later seed the requested root separately or the type has changed.
-        if !self.root_names.is_empty()
-            && let Some(names) = self.root_names.remove(&self.b.file_id(node))
-        {
-            for (name, idx) in names {
+        let requested = if self.root_names.is_empty() {
+            None
+        } else {
+            self.root_names.remove(&self.b.file_id(node))
+        };
+
+        if let Some(names) = &requested {
+            for (name, &idx) in names {
                 let root = &mut self.roots[idx];
 
                 if let Some(res) = &root.resolved {
-                    root.pipe = listing.reconcile_root(&name, &res.meta, root.pipe);
+                    root.pipe = listing.reconcile_root(name, &res.meta, root.pipe, error.is_none());
 
                     if let Some(id) = root.node {
                         self.b.record_pipe(id, root.pipe);
@@ -869,6 +881,17 @@ impl<'a> Coordinator<'a> {
             }
             if e.error.is_none() {
                 self.b.record_pipe(id, e.pipe);
+
+                // A matching excluded row will be seeded as its own
+                // tree. Count the name only once in the private check.
+                if d.state == State::Excluded
+                    && e.pipe == PipeEvidence::Fifo
+                    && requested
+                        .as_ref()
+                        .is_some_and(|names| names.contains_key(listing.name(e)))
+                {
+                    self.b.pipe_placeholders.insert(id);
+                }
 
                 match d.state {
                     State::NotScanned => {
@@ -1016,7 +1039,7 @@ impl<'a> Coordinator<'a> {
 
         let Coordinator {
             roots,
-            b,
+            mut b,
             opts,
             workers,
             start,
@@ -1044,6 +1067,12 @@ impl<'a> Coordinator<'a> {
                     }),
                 }
             } else if let Some(res) = &r.resolved {
+                // A covered or duplicate root may now point to a different
+                // allocation. Its original observation still constrains peers.
+                if r.pipe == PipeEvidence::Unverified && res.meta.kind != Kind::Dir {
+                    b.displaced.insert((res.meta.id(), res.meta.btime));
+                }
+
                 let (status, node) = match r.dup_of {
                     Some(p) => (RootStatus::Duplicate, roots[p].node),
                     None => match (r.status, r.node) {

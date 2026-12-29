@@ -1368,6 +1368,76 @@ fn interactive_review_remaining() {
     );
 }
 
+fn named_pipe_without_parent_listing(base: &Path, reader: Reader) {
+    use crate::report;
+    use crate::storage::RootStatus;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = tempfile::tempdir_in(base).unwrap();
+    let home = tmp.path();
+    let dir = home.join("output");
+    fs::create_dir(&dir).unwrap();
+    let pipe = dir.join("pipe");
+    let peer = dir.join("peer");
+    fifo(&pipe);
+    fs::hard_link(&pipe, &peer).unwrap();
+    let ino = fs::symlink_metadata(&pipe).unwrap().ino();
+
+    // Search and write are allowed. Knowing a name suffices for stat,
+    // but the scan cannot verify its spelling by reading the parent.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o311)).unwrap();
+    let denied = fs::read_dir(&dir).unwrap_err();
+    let engine = Engine::new(Darwin::new(reader), 2);
+    let resolved = engine
+        .resolve(std::slice::from_ref(&pipe), &CancelToken::new())
+        .unwrap();
+    let mut t = explorer_for(&pipe, home, reader);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
+    let public = resolved[0].as_ref().unwrap();
+    assert_eq!(public.name.as_deref(), Some(b"pipe".as_slice()));
+    assert_eq!(public.meta.kind, Kind::Other);
+    assert_eq!(public.meta.nlink, 2);
+    assert_eq!(public.meta.ino, ino);
+
+    let scan = t.app().result().unwrap().clone();
+    let root = &scan.roots()[0];
+    assert_eq!(root.status, RootStatus::Scanned);
+    assert_eq!(
+        scan.node(root.node.unwrap()).pipe(),
+        PipeEvidence::Unverified
+    );
+    let report = report::build_scan(
+        &scan,
+        report::Options::default(),
+        &report::Meta::new("test", std::time::UNIX_EPOCH),
+    );
+    let entry = report.roots[0].entry.as_ref().unwrap();
+    assert_eq!(entry.kind, "other");
+    assert_eq!(entry.nlink, 2);
+
+    // Restoring permissions cannot upgrade evidence during preview.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    t.rt.fixture_sweep(crate::execute::Native::fixture(
+        Protection::Darwin,
+        move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+            Err(Error::Internal)
+        },
+    ));
+    t.chars("1");
+    assert_eq!(t.app().highlighted(), root.node);
+    t.chars(" W");
+    assert!(t.pump_until(UI_WAIT, |a| a.sweep_blocked()));
+    assert!(!t.app().confirming_sweep());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    for path in [&pipe, &peer] {
+        assert_eq!(fs::symlink_metadata(path).unwrap().ino(), ino);
+    }
+}
+
 fn named_pipe_aliases(base: &Path, reader: Reader) {
     use crate::storage::RootStatus;
 
@@ -1385,6 +1455,19 @@ fn named_pipe_aliases(base: &Path, reader: Reader) {
             assert_eq!(alternate, "LEFT");
             continue;
         }
+
+        // An alternate spelling cannot take the byte-exact shortcut.
+        // Cancel between reads and check that no evidence can escape.
+        use crate::platform::Provider;
+        let checks = std::cell::Cell::new(0);
+        let interrupted = Darwin::new(reader)
+            .resolve_root_for_scan(&alias, &|| {
+                checks.set(checks.get() + 1);
+                checks.get() >= 2
+            })
+            .unwrap();
+        assert_eq!(checks.get(), 2);
+        assert_eq!(interrupted.pipe, PipeEvidence::Unverified);
 
         let both = scan(&[&left, &alias, &sibling], reader, 2);
         let roots = both.roots();
@@ -1432,6 +1515,7 @@ fn named_pipes() {
         pipes::bounded(base, |base| {
             for reader in [Reader::Bulk, Reader::Fstatat] {
                 println!("{reader:?}");
+                named_pipe_without_parent_listing(base, reader);
                 named_pipe_aliases(base, reader);
                 pipes::interactive(base, |home| explorer(home, reader));
                 pipes::bindings(

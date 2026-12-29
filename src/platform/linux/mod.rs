@@ -310,11 +310,15 @@ impl Provider for Linux {
     }
 
     fn resolve_root_with_mount(&self, path: &Path) -> Result<(Resolved, Option<u64>), FsError> {
-        self.resolve_root_for_scan(path)
+        self.resolve_root_for_scan(path, &|| false)
             .map(|r| (r.root, r.parent_mount))
     }
 
-    fn resolve_root_for_scan(&self, path: &Path) -> Result<RootObservation, FsError> {
+    fn resolve_root_for_scan(
+        &self,
+        path: &Path,
+        _stale: &dyn Fn() -> bool,
+    ) -> Result<RootObservation, FsError> {
         let abs = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -330,6 +334,7 @@ impl Provider for Linux {
         let name = resolved.file_name().map(|n| n.as_bytes().to_vec());
 
         Ok(RootObservation {
+            displaced: None,
             root: Resolved {
                 path: resolved,
                 meta,

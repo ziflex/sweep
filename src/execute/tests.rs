@@ -1676,6 +1676,20 @@ fn fifo_peers_must_agree_without_changing_allocation_totals() {
         allocated: 512,
         ..Meta::default()
     };
+
+    // Conflicting observations discarded by a provider do not become
+    // phantom paths. A later reuse with a distinct birth remains distinct.
+    for birth in [0, pipe.btime, pipe.btime + 1] {
+        let mut b = ScanBuilder::new();
+        let id = b.add_tree(b"/a", &pipe, State::Scanned).unwrap();
+        b.record_pipe(id, Fifo);
+        b.displaced.insert((pipe.id(), birth));
+        let scan = b.finish(vec![], ScanInfo::default());
+        assert_eq!(scan.totals().allocated, pipe.allocated);
+        assert_eq!(scan.node(id).link_group().unwrap().paths, 1);
+        assert_eq!(validate(scan.node(id)).is_ok(), birth > pipe.btime);
+    }
+
     for (peer, evidence) in [
         (pipe, Fifo),
         (pipe, PipeEvidence::None),
@@ -1921,9 +1935,74 @@ fn attachment_inside_blocked_scope_forbids_any_partition() {
     assert_eq!(result.unwrap_err(), Error::Overlap.into());
 }
 
+// Resolution of all requested roots completes before the first directory
+// read. Change only the nested name while the parent listing is gated.
+fn gated_pipe_scan(
+    fs: &Arc<crate::testkit::MemFs>,
+    workers: usize,
+    excluded: bool,
+    change: impl FnOnce(),
+) -> Arc<ScanResult> {
+    use crate::scanner::{Engine, Exclude, ScanOptions};
+
+    let mut gate = fs.gate("/r");
+    let engine = Engine::new(fs.clone(), workers);
+    let scan = std::thread::spawn(move || {
+        let mut opts = ScanOptions::new(vec!["/r".into(), "/r/pipe".into()]);
+
+        if excluded {
+            opts.exclude = Exclude::new(&["/r/pipe"]).unwrap();
+        }
+
+        engine.scan(&opts, &CancelToken::new(), None).unwrap()
+    });
+    gate.entered
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    change();
+    gate.release();
+    let result = Arc::new(scan.join().unwrap());
+
+    assert_eq!(
+        fs.stats
+            .pipe_opens
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    result
+}
+
+fn check_pipe_review(scan: &Arc<ScanResult>, id: NodeId, eligible: bool) {
+    let marks = Selection::capture(scan, 1, &[id].into());
+    let review = Request::prepare_with(
+        scan.clone(),
+        marks,
+        Protection::Darwin,
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap();
+
+    if eligible {
+        let Preparation::Ready(r) = review else {
+            panic!("consistent name was blocked")
+        };
+        assert_eq!(r.order(), [id]);
+        assert_eq!(scan.node(id).pipe(), PipeEvidence::Fifo);
+    } else {
+        let Preparation::Blocked(b) = review else {
+            panic!("contradictory name was reviewable")
+        };
+        assert!(b.remaining.is_empty());
+        assert_eq!(b.groups.len(), 1);
+        assert_eq!(b.groups[0].findings[0].node, id);
+        assert_eq!(b.groups[0].findings[0].error, Error::Incomplete);
+        assert_eq!(scan.node(id).pipe(), PipeEvidence::Unverified);
+    }
+}
+
 #[test]
 fn a_nested_root_cannot_borrow_fifo_evidence_across_replacement() {
-    use crate::scanner::{Engine, Exclude, ScanOptions};
     use crate::storage::RootStatus;
     use crate::testkit::MemFs;
 
@@ -1958,26 +2037,7 @@ fn a_nested_root_cannot_borrow_fifo_evidence_across_replacement() {
                     _ => unreachable!(),
                 };
                 change(before);
-                // Resolution of all requested roots completes before the
-                // first directory read. Replace only the nested name.
-                let mut gate = fs.gate("/r");
-                let engine = Engine::new(fs.clone(), workers);
-                let scan = std::thread::spawn(move || {
-                    let mut opts = ScanOptions::new(vec!["/r".into(), path.into()]);
-
-                    if excluded {
-                        opts.exclude = Exclude::new(&[path]).unwrap();
-                    }
-
-                    engine.scan(&opts, &CancelToken::new(), None).unwrap()
-                });
-                gate.entered
-                    .recv_timeout(std::time::Duration::from_secs(10))
-                    .unwrap();
-                change(after);
-                gate.release();
-
-                let scan = Arc::new(scan.join().unwrap());
+                let scan = gated_pipe_scan(&fs, workers, excluded, || change(after));
                 let parent = scan.node(scan.roots()[0].node.unwrap());
                 let listed = parent.child(b"pipe").unwrap();
                 let root = &scan.roots()[1];
@@ -2009,14 +2069,102 @@ fn a_nested_root_cannot_borrow_fifo_evidence_across_replacement() {
                     assert!(!matches!(review, Ok(Preparation::Ready(_))), "{scenario}");
                     assert_eq!(scan.node(id).pipe(), PipeEvidence::Unverified, "{scenario}");
                 }
-
-                assert_eq!(
-                    fs.stats
-                        .pipe_opens
-                        .load(std::sync::atomic::Ordering::SeqCst),
-                    0
-                );
             }
         }
+    }
+}
+
+#[test]
+fn a_replaced_fifo_root_cannot_clear_its_surviving_link() {
+    use crate::storage::RootStatus;
+    use crate::testkit::MemFs;
+
+    for workers in [1, 4] {
+        for excluded in [true, false] {
+            for replace in [false, true] {
+                let fs = Arc::new(MemFs::new());
+                fs.mkdir_all("/r")
+                    .fifo("/r/pipe")
+                    .link("/r/pipe", "/r/peer");
+
+                let scan = gated_pipe_scan(&fs, workers, excluded, || {
+                    if replace {
+                        fs.other("/r/pipe").set_nlink("/r/peer", 1);
+                    }
+                });
+                let root = &scan.roots()[1];
+                assert_eq!(root.status == RootStatus::Covered, !excluded);
+                let parent = scan.node(scan.roots()[0].node.unwrap());
+                let peer = parent.child(b"peer").unwrap();
+                let retained = scan.node(peer);
+                let paths = retained.link_group().map_or(1, |g| g.paths);
+
+                // A covered original is evidence only. An excluded name
+                // still has its own tree, charged exactly once.
+                assert_eq!(paths, if replace && !excluded { 1 } else { 2 });
+                assert_eq!(retained.nlink(), if replace { 1 } else { 2 });
+                check_pipe_review(&scan, peer, !replace);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_excluded_fifo_name_still_requires_a_link() {
+    use crate::scanner::{Engine, Exclude, ScanOptions};
+    use crate::testkit::MemFs;
+
+    for nlink in [2, 1] {
+        let fs = Arc::new(MemFs::new());
+        fs.mkdir_all("/r")
+            .fifo("/r/pipe")
+            .link("/r/pipe", "/r/peer")
+            .set_nlink("/r/peer", nlink);
+        let mut opts = ScanOptions::new(vec!["/r".into()]);
+        opts.exclude = Exclude::new(&["/r/pipe"]).unwrap();
+        let scan = Arc::new(
+            Engine::new(fs, 2)
+                .scan(&opts, &CancelToken::new(), None)
+                .unwrap(),
+        );
+        let parent = scan.node(scan.roots()[0].node.unwrap());
+        let peer = parent.child(b"peer").unwrap();
+        assert_eq!(
+            scan.node(parent.child(b"pipe").unwrap()).state(),
+            State::Excluded
+        );
+        assert_eq!(scan.node(peer).link_group().map_or(1, |g| g.paths), 1);
+        assert_eq!(scan.totals().others, 1);
+        check_pipe_review(&scan, peer, nlink == 2);
+    }
+}
+
+#[test]
+fn a_missing_fifo_root_stays_in_the_report_but_blocks_review() {
+    use crate::scanner::{Engine, ScanOptions};
+    use crate::storage::RootStatus;
+    use crate::testkit::MemFs;
+
+    for workers in [1, 4] {
+        let fs = Arc::new(MemFs::new());
+        fs.mkdir_all("/r").fifo("/r/pipe");
+        let opts = ScanOptions::new(vec!["/r/pipe".into()]);
+        let direct = Arc::new(
+            Engine::new(fs.clone(), workers)
+                .scan(&opts, &CancelToken::new(), None)
+                .unwrap(),
+        );
+        check_pipe_review(&direct, direct.roots()[0].node.unwrap(), true);
+
+        let scan = gated_pipe_scan(&fs, workers, false, || fs.remove("/r/pipe"));
+        let root = &scan.roots()[1];
+        assert_eq!(root.status, RootStatus::Scanned);
+        let id = root.node.unwrap();
+        assert_eq!(scan.node(id).kind(), Kind::Other);
+        assert_eq!(
+            scan.node(id).file_id(),
+            direct.node(direct.roots()[0].node.unwrap()).file_id()
+        );
+        check_pipe_review(&scan, id, false);
     }
 }

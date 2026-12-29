@@ -377,7 +377,12 @@ fn run_job<P: Provider>(p: &P, job: Job) -> Option<Msg> {
             None
         }
         JobKind::Root { idx, path } => {
-            let result = p.resolve_root_for_scan(&path);
+            let result = p.resolve_root_for_scan(&path, &|| job.scan.stale());
+
+            if job.scan.stale() {
+                return None;
+            }
+
             let mut ancestors = Vec::new();
             let mut parent_mount = None;
             let mut parent_mode = None;

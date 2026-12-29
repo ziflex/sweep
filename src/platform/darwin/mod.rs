@@ -169,27 +169,38 @@ fn kind_from_dtype(t: rustix::fs::FileType) -> Kind {
 /// (experiment in docs/accounting.md). It follows a final symbolic link, so the answer is
 /// accepted only if it names the same object in the same directory;
 /// otherwise (a concurrent replacement) the caller keeps the requested name.
-fn entry_name(path: &Path, meta: &Meta, pipe: &mut PipeEvidence) -> Option<Vec<u8>> {
-    if matches!(meta.kind, Kind::Dir | Kind::Symlink) {
-        return None;
-    }
+fn entry_name(path: &Path) -> Option<(Vec<u8>, Meta, PipeEvidence)> {
     let canon = std::fs::canonicalize(path).ok()?;
     if canon.parent() != path.parent() {
         return None;
     }
 
+    let name = canon.file_name()?.as_bytes().to_vec();
     let (again, observed) = observed_lstat(&canon).ok()?;
+    Some((name, again, observed))
+}
 
-    *pipe = pipe.reconcile(meta, observed, &again);
+// Keep the original stat for reporting if a follow-up cannot confirm it.
+// A failed repeat lookup must not leave a pipe eligible for removal.
+fn corroborate_name(
+    observation: &mut RootObservation,
+    stored: Option<(Vec<u8>, Meta, PipeEvidence)>,
+) {
+    let Some((name, again, observed)) = stored else {
+        if observation.pipe == PipeEvidence::Fifo {
+            observation.pipe = PipeEvidence::Unverified;
+        }
 
-    if *pipe == PipeEvidence::Unverified {
-        return None;
+        return;
+    };
+    let meta = &observation.root.meta;
+    observation.pipe = observation.pipe.reconcile(meta, observed, &again);
+
+    if observation.pipe == PipeEvidence::Unverified {
+        observation.displaced = Some((again.id(), again.btime));
+    } else if again.id() == meta.id() && again.kind == meta.kind {
+        observation.root.name = Some(name);
     }
-
-    if again.id() != meta.id() || again.kind != meta.kind {
-        return None;
-    }
-    canon.file_name().map(|n| n.as_bytes().to_vec())
 }
 
 /// `lstat(path)`.
@@ -203,81 +214,98 @@ fn observed_lstat(path: &Path) -> Result<(Meta, PipeEvidence), FsError> {
         .map_err(|e| FsError::os(SysOp::Lstat, errno_of(e)))
 }
 
+fn observe_root(path: &Path) -> Result<RootObservation, FsError> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| FsError::from_io(SysOp::Realpath, &e))?
+            .join(path)
+    };
+
+    // Resolve symbolic links in every component except the last; "." and
+    // ".." as the last component are resolved as part of the path.
+    let resolved = match abs.components().next_back() {
+        Some(Component::Normal(name)) => {
+            let parent = abs.parent().unwrap_or(Path::new("/"));
+            let parent =
+                std::fs::canonicalize(parent).map_err(|e| FsError::from_io(SysOp::Realpath, &e))?;
+            parent.join(name)
+        }
+        _ => std::fs::canonicalize(&abs).map_err(|e| FsError::from_io(SysOp::Realpath, &e))?,
+    };
+
+    let (meta, pipe) = observed_lstat(&resolved)?;
+    let parent = resolved
+        .parent()
+        .and_then(|p| lstat(p).ok())
+        .map(|m| m.id());
+    let name = resolved.file_name().map(|n| n.as_bytes().to_vec());
+    let mut observation = RootObservation {
+        root: Resolved {
+            path: resolved,
+            meta,
+            parent,
+            name,
+        },
+        parent_mount: None,
+        pipe,
+        displaced: None,
+    };
+
+    // realpath can name a sibling link of a FIFO. Keep the requested
+    // spelling for public lookup, which must never list a directory.
+    let multiple = pipe == PipeEvidence::Fifo && meta.nlink > 1;
+
+    if !multiple && !matches!(meta.kind, Kind::Dir | Kind::Symlink) {
+        let stored = entry_name(&observation.root.path);
+        corroborate_name(&mut observation, stored);
+    }
+
+    // A direct root has no enclosing listing. Use the same no-follow
+    // lookup as the directory reader, on the resolved parent only.
+    let meta = &mut observation.root.meta;
+
+    if matches!(meta.kind, Kind::File | Kind::Dir)
+        && meta.btime == 0
+        && let (Some(dir), Some(raw)) = (
+            observation.root.path.parent(),
+            observation.root.name.as_ref(),
+        )
+        && let Ok(c) = std::ffi::CString::new(raw.as_slice())
+        && let Ok(fd) = rustix::fs::open(
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW_ANY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        && let Ok(st) = rustix::fs::fstat(&fd)
+        && Some(meta_from_stat(&st).id()) == parent
+    {
+        attributes::corroborate(&fd, &c, meta);
+    }
+
+    Ok(observation)
+}
+
 impl Provider for Darwin {
     type Dir = DarwinDir;
 
     fn resolve_root(&self, path: &Path) -> Result<Resolved, FsError> {
-        self.resolve_root_for_scan(path).map(|r| r.root)
+        observe_root(path).map(|r| r.root)
     }
 
-    fn resolve_root_for_scan(&self, path: &Path) -> Result<RootObservation, FsError> {
-        let abs = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map_err(|e| FsError::from_io(SysOp::Realpath, &e))?
-                .join(path)
-        };
-        // Resolve symbolic links in every component except the last; "." and
-        // ".." as the last component are resolved as part of the path.
-        let resolved = match abs.components().next_back() {
-            Some(Component::Normal(name)) => {
-                let parent = abs.parent().unwrap_or(Path::new("/"));
-                let parent = std::fs::canonicalize(parent)
-                    .map_err(|e| FsError::from_io(SysOp::Realpath, &e))?;
-                parent.join(name)
-            }
-            _ => std::fs::canonicalize(&abs).map_err(|e| FsError::from_io(SysOp::Realpath, &e))?,
-        };
+    fn resolve_root_for_scan(
+        &self,
+        path: &Path,
+        stale: &dyn Fn() -> bool,
+    ) -> Result<RootObservation, FsError> {
+        let mut observation = observe_root(path)?;
 
-        let (mut meta, mut pipe) = observed_lstat(&resolved)?;
-        let parent = resolved
-            .parent()
-            .and_then(|p| lstat(p).ok())
-            .map(|m| m.id());
-
-        let name = match resolved.file_name() {
-            // realpath can return a different hard link of a FIFO. Confirm
-            // the stored name separately, keeping the requested path intact.
-            Some(n) if pipe == PipeEvidence::Fifo && meta.nlink > 1 => {
-                let dir = resolved.parent().ok_or_else(FsError::identity_changed)?;
-                let id = parent.ok_or_else(FsError::identity_changed)?;
-
-                Some(pipe_name::stored(dir, id, n.as_bytes(), &meta, &mut pipe)?)
-            }
-            Some(n) => Some(
-                entry_name(&resolved, &meta, &mut pipe).unwrap_or_else(|| n.as_bytes().to_vec()),
-            ),
-            None => None,
-        };
-
-        // A direct root has no enclosing listing. Use the same no-follow
-        // lookup as the directory reader, on the resolved parent only.
-        if matches!(meta.kind, Kind::File | Kind::Dir)
-            && meta.btime == 0
-            && let (Some(dir), Some(raw)) = (resolved.parent(), name.as_ref())
-            && let Ok(c) = std::ffi::CString::new(raw.as_slice())
-            && let Ok(fd) = rustix::fs::open(
-                dir,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW_ANY | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            && let Ok(st) = rustix::fs::fstat(&fd)
-            && Some(meta_from_stat(&st).id()) == parent
-        {
-            attributes::corroborate(&fd, &c, &mut meta);
+        if observation.pipe == PipeEvidence::Fifo && observation.root.meta.nlink > 1 {
+            pipe_name::verify(&mut observation, stale)?;
         }
 
-        Ok(RootObservation {
-            root: Resolved {
-                path: resolved,
-                meta,
-                parent,
-                name,
-            },
-            parent_mount: None,
-            pipe,
-        })
+        Ok(observation)
     }
 
     fn lstat(&self, path: &Path) -> Result<Meta, FsError> {
@@ -415,4 +443,52 @@ fn stat_entry(
     }
 
     Ok((meta, pipe_from_stat(&st)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_or_contrary_followup_preserves_the_first_stat_only() {
+        let meta = Meta {
+            kind: Kind::Other,
+            dev: 3,
+            ino: 4,
+            btime: 5,
+            nlink: 1,
+            ..Meta::default()
+        };
+        let replacement = Meta { ino: 7, ..meta };
+
+        for again in [None, Some(replacement), Some(meta)] {
+            let mut observation = RootObservation {
+                root: Resolved {
+                    path: "/r/P".into(),
+                    name: Some(b"P".to_vec()),
+                    meta,
+                    parent: None,
+                },
+                parent_mount: None,
+                pipe: PipeEvidence::Fifo,
+                displaced: None,
+            };
+
+            corroborate_name(
+                &mut observation,
+                again.map(|m| (b"p".to_vec(), m, PipeEvidence::Fifo)),
+            );
+            assert_eq!(observation.root.meta, meta);
+
+            if again == Some(meta) {
+                assert_eq!(observation.root.name.as_deref(), Some(b"p".as_slice()));
+                assert_eq!(observation.pipe, PipeEvidence::Fifo);
+                assert_eq!(observation.displaced, None);
+            } else {
+                assert_eq!(observation.root.name.as_deref(), Some(b"P".as_slice()));
+                assert_eq!(observation.pipe, PipeEvidence::Unverified);
+                assert_eq!(observation.displaced, again.map(|m| (m.id(), m.btime)));
+            }
+        }
+    }
 }
