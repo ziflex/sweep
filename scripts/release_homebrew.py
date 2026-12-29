@@ -187,8 +187,6 @@ def published(tag, *, event=True):
                 and asset["browser_download_url"] == url(version, name), "release asset metadata")
         digest = asset.get("digest") or ""
         require(re.fullmatch("sha256:[0-9a-f]{64}", digest), "missing GitHub SHA-256")
-        require(type(asset["id"]) is int and asset["id"] > 0
-                and all(asset["id"] != pin[0] for pin in pins), "invalid or repeated asset ID")
         pins.append((asset["id"], asset["size"], digest[7:]))
     return Release(version, revision, release["id"], tuple(pins))
 

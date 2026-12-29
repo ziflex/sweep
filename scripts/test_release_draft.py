@@ -723,6 +723,25 @@ class Command(Release):
         self.assertIn("Draft ID 1001", out)
         self.assertNotIn("DELETE", out)
 
+    def test_malformed_asset_ids_never_issue_a_receipt(self):
+        class Broken(Simulation):
+            def create(self, *args):
+                result = super().create(*args)
+                first, second, *_ = self.releases[0]["assets"]
+                if case == "missing":
+                    first.pop("id")
+                else:
+                    first["id"] = second["id"] if case == "duplicate" else case
+                return result
+
+        for case in ("missing", "duplicate", None, "1", True, 0, -1):
+            with self.subTest(case=case):
+                status, out = self.main(Broken(TAG, REVISION))
+                self.assertEqual(status, 1)
+                self.assertIn("could not confirm the draft", out)
+                self.assertIn("Do not publish or retry", out)
+                self.assertFalse((self.temp / "outputs").exists())
+
     def test_malformed_readback_is_an_unknown_outcome(self):
         class Broken(Simulation):
             def lookup(self, path, paginated=False):

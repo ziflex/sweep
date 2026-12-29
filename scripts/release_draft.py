@@ -224,13 +224,16 @@ def check_release(release):
             and type(release.get("draft")) is bool
             and (not release["draft"] or release.get("published_at") is None)
             and isinstance(release.get("assets"), list), "GitHub lookup")
+    ids = set()
     for asset in release["assets"]:
         require(isinstance(asset, dict)
+                and type(asset.get("id")) is int and asset["id"] > 0 and asset["id"] not in ids
                 and isinstance(asset.get("name"), str) and asset["name"].strip()
                 and isinstance(asset.get("state"), str) and asset["state"].strip()
                 and type(asset.get("size")) is int and asset["size"] >= 0
                 and (asset.get("digest") is None or isinstance(asset["digest"], str)),
                 "GitHub lookup")
+        ids.add(asset["id"])
 
 
 class GitHub:
