@@ -6,7 +6,7 @@ Every spread is the median (minimum–maximum). Throughput, ratios and signed ti
 
 26.7.3 25G342, kernel 25.6.0, /bin/rm (26.7.3 25G342). Measured `fd4665cee5092f5dac918353995f84aa0eafd0ed`. One-minute load before primary legs 3.92 (1.97–8.14).
 
-36 valid pairs. Six warm-ups, one link control and six descriptor pairs are separate. No failed or excluded primary pairs.
+This campaign includes all 36 primary pairs. Six warm-ups, one link control and six descriptor pairs are separate.
 
 ### Confirmation to report and invocation to exit
 
@@ -158,7 +158,7 @@ Scale median report time by the median diagnostic phase fraction. Full phase col
 
 Ubuntu 26.04.1 LTS, kernel 7.0.0-48-generic, /usr/bin/gnurm (rm (GNU coreutils) 9.7). Measured `fd4665cee5092f5dac918353995f84aa0eafd0ed`. One-minute load before primary legs 0.34 (0.00–0.49).
 
-36 valid pairs. Six warm-ups, one link control and six descriptor pairs are separate. No failed or excluded primary pairs.
+This campaign includes all 36 primary pairs. Six warm-ups, one link control and six descriptor pairs are separate.
 
 ### Confirmation to report and invocation to exit
 

@@ -164,6 +164,11 @@ class Summary(unittest.TestCase):
             output = summary.render([rows])
             self.assertIn("Excluded all 36 pairs", output)
             self.assertNotIn("entries/s", output)
+            other = rows[:-1] + [dict(note, excluded="competing-tests")]
+            self.assertIn("Other tests overlapped", summary.render([other]))
+            self.assertNotIn("entries/s", summary.render([other]))
+            with self.assertRaises(ValueError):
+                summary.render([rows[:-1] + [dict(note, excluded="unknown")]])
             with self.assertRaises(ValueError):
                 summary.validate(rows)
             with self.assertRaises(ValueError):

@@ -127,11 +127,13 @@ def section(rows):
     if "excluded" in rows[-1]:
         # A complete capture can fail the idle-host condition after launch.
         # Validate all of it and show the disposition without reporting speeds.
-        require(rows[-1]["excluded"] == "competing-builds", "unknown exclusion")
+        causes = {"competing-builds": "Other builds", "competing-tests": "Other tests"}
+        code = rows[-1]["excluded"]
+        require(code in causes, "unknown exclusion")
         legs, _ = validate(rows[:-1])
         primary = [r for r in legs if r["kind"] == "primary"]
         return [f'## Excluded {meta["system"]} run from {meta["started"]}', "",
-                f'Other builds overlapped this campaign. Excluded all {len(primary) // 2} pairs '
+                f'{causes[code]} overlapped this campaign. Excluded all {len(primary) // 2} pairs '
                 f'before comparison. One-minute load before primary legs '
                 f'{spread(r["load"][0] for r in primary)}.', ""]
     if "stopped" in rows[-1]:

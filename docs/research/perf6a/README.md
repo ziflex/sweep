@@ -6,25 +6,32 @@ the first two metadata reads has little room to help. In the Linux VM,
 checking files before removal took most of the time, especially verifying
 mount paths in a deep tree. Measure path work there before changing it.
 
-For the mixed folder with **10,134 entries**, these are the medians of
-six alternating pairs per host. The last two columns use paired times.
+For the mixed folder with **10,134 entries**, each row summarizes six
+alternating pairs on one host and revision. The last two columns use
+paired times. The small Mac difference changed sign. The Linux gap
+remained over 140 ms at the median in both runs.
 
 | Host | Enter to report | Enter to fresh results | System `rm -r` | Sweep / rm | Sweep − rm (range) |
 |---|---:|---:|---:|---:|---:|
-| macOS arm64, APFS | 839.08 ms | 839.85 ms | 829.84 ms | 1.01× | +9.42 ms (−134.99 to +120.97) |
-| Linux arm64 VM, ext4 | 193.89 ms | 194.49 ms | 46.26 ms | 4.11× | +147.22 ms (+136.16 to +150.76) |
+| macOS arm64, APFS · original | 839.08 ms | 839.85 ms | 829.84 ms | 1.01× | +9.42 ms (−134.99 to +120.97) |
+| macOS arm64, APFS · repeat | 778.11 ms | 778.83 ms | 789.81 ms | 0.99× | −4.36 ms (−162.56 to +63.78) |
+| Linux arm64 VM, ext4 · original | 193.89 ms | 194.49 ms | 46.26 ms | 4.11× | +147.22 ms (+136.16 to +150.76) |
+| Linux arm64 VM, ext4 · repeat | 197.63 ms | 198.38 ms | 53.22 ms | 3.69× | +143.72 ms (+140.44 to +147.50) |
 
-See the [full tables](tables.md) for all six workloads, variation,
-throughput, CPU, memory, descriptor samples and phase times.
-[Rebuild them offline](#reproducing-the-tables-without-running-removal)
-or [repeat the original comparison](#repeating-the-confined-measurement).
+See the [original tables](tables.md) and [repeat tables](replay-tables.md)
+for all six workloads, variation, throughput, CPU, memory, descriptor
+samples and phase times. The [repeat](#repeating-the-schedule-after-review)
+used the same product with revised test supervision.
+[Rebuild both sets of tables offline](#reproducing-the-tables-without-running-removal)
+or [repeat the confined comparison](#repeating-the-confined-measurement).
 
 ## Where the wait occurs
 
-Mixed selection settled in 0.60 ms on macOS and 1.01 ms on Linux.
+In the original comparison, mixed selection settled in 0.60 ms on macOS
+and 1.01 ms on Linux.
 The Cancel-focused confirmation appeared in 0.64 and 0.95 ms respectively.
 After Enter, the observed leaf was already gone by 1.03 and 0.84 ms.
-Nearly all the remaining wait was inside the time to the report. Fresh
+Almost all the wait followed the first observed effect and preceded the report. Fresh
 results followed within another 0.78 and 0.64 ms at the median. No
 primary report and refreshed status arrived in the same PTY read.
 
@@ -125,27 +132,33 @@ differences as exploratory.
 For [#123](https://github.com/ziflex/sweep/issues/123), the main comparison is
 **Enter on Delete to the first complete Sweep report** against **invoking
 the system `rm -r` through observed exit**. Both must remove exactly the
-same names. The reference price includes process startup. It buys no
-selection review, live guard checks, per-entry receipt or fresh results.
-Its time ratio alone predicts no attainable Sweep speedup.
+same names. The reference includes process startup. It omits selection
+review, live guard checks, receipts and refresh. The paired ratio
+cannot establish an attainable Sweep speedup.
 
 ### Revision and hosts
 
 The branch base and product reference are
 [`2907cc69f1909741ad9c4ebfef2bec74cf558a98`](https://github.com/ziflex/sweep/commit/2907cc69f1909741ad9c4ebfef2bec74cf558a98),
-including [#122](https://github.com/ziflex/sweep/pull/122). Both campaigns
+including [#122](https://github.com/ziflex/sweep/pull/122). The original comparisons
 used [`fd4665cee5092f5dac918353995f84aa0eafd0ed`](https://github.com/ziflex/sweep/commit/fd4665cee5092f5dac918353995f84aa0eafd0ed).
-The difference is confined to `tests/` and `scripts/perf6a/`. The `src`
-tree is `9825091be4bae8a7fec6f7d83108933d0408dffb` at both revisions.
+After a test harness correction we measured
+[`a2bdca8e8db5c94cc6a44c93293f8f0c1d3110ef`](https://github.com/ziflex/sweep/commit/a2bdca8e8db5c94cc6a44c93293f8f0c1d3110ef)
+separately. Both changes from the reference are confined to `tests/` and
+`scripts/perf6a/`. All three have the same `src` tree,
+`9825091be4bae8a7fec6f7d83108933d0408dffb`.
 The later commits publishing this research are outside the measurement.
 
 | Identity | SHA-256 |
 |---|---|
-| Harness diff | `fc501756f91492ec448cd4e791ab0f5e50bbce02ef911cffa8f1cad51ab8c13d` |
+| Original harness diff | `fc501756f91492ec448cd4e791ab0f5e50bbce02ef911cffa8f1cad51ab8c13d` |
 | Separate native timer patch | `d5a72d33fc3308ca7e01abe40d5eb76e2f46b13ea9775a3ab46956bd1915299d` |
 | Additional Linux mount timer patch | `a5d3a0875e51a84543e6cbd978090eacf4c4c948ae1795276df28f0428a578a0` |
-| macOS release | `a3ea25ae5db31a597b9e90964bbf318f0d93003194b4ae1f4c5c208ce3eb4246` |
-| Linux release | `8f740b2c7e88dacfb21ea7c91f717d2186551e7a5838fe57dbfff919c3cdb0cc` |
+| Original macOS release | `a3ea25ae5db31a597b9e90964bbf318f0d93003194b4ae1f4c5c208ce3eb4246` |
+| Original Linux release | `8f740b2c7e88dacfb21ea7c91f717d2186551e7a5838fe57dbfff919c3cdb0cc` |
+| Repeat harness diff | `04918a655a49b6146baab26cfb896bd29bd4044142c94eea64c64aa74ada4201` |
+| Repeat macOS release | `b582af1a3d629e36e3151e741f748877b47dbf002ed61233e36ba7da836dbfad` |
+| Repeat Linux release | `9d96030af5961aaff5816ef48f8b65c8c62bf10c622fcf242469b4be4f914865` |
 
 * **macOS** ran natively on an Apple M2 Max, 12 logical CPUs and 96 GiB,
   macOS 26.7.3 (25G342), Darwin 25.6.0 arm64. The lab used writable local
@@ -160,11 +173,15 @@ The later commits publishing this research are outside the measurement.
   `workload.rs` followed by `marked/tree.rs`. Paths, OS SDK and build
   metadata can change binary digests on a rebuild.
 
-The included runs were serial on 2026-12-29 UTC. Linux ran 19:09–19:12,
+The original included runs were serial on 2026-12-29 UTC. Linux ran 19:09–19:12,
 then macOS 19:12–19:18. No other builds or test jobs appeared in host
 checks around the comparisons. The physical one-minute load was 2.88
 before Linux, 1.90 just after its primary legs and 2.24 before macOS.
-The guest started at 0.00. Five- and fifteen-minute averages retain earlier
+The guest started at 0.00. Before the repeat we found an idle debug
+explorer left by an earlier Linux PTY preflight. It showed 0.0% CPU then.
+After verifying its executable and working directory belonged to the
+disposable checkout, we stopped it. Its CPU usage during the original
+comparison is unknown. Five- and fifteen-minute averages retain earlier
 activity. These are warm, local observations on a shared machine.
 Six pairs per shape leave substantial uncertainty.
 
@@ -176,6 +193,55 @@ One appended disposition records the observation and SHA-256 of the
 unmodified bytes preceding it. The summarizer checks that digest and
 validates the capture, then omits every speed statistic from it. The later
 macOS run repeated the full schedule. No individual pairs were replaced.
+
+### Repeating the schedule after review
+
+The original captures passed all the independent success checks. Review
+found that the harness could stop on a bad receipt or child exit before
+checking every survivor. It could also reap an unexpectedly exited
+launcher before stopping its process group. The repeat changes failure
+handling, including how the owner observes child exit. It keeps the same
+workload, timing boundaries, schedule and verification requirements.
+
+The [owner](../../../tests/support/marked/process.rs) now observes the
+leader without reaping it. On abnormal exit it signals the private group
+while the leader still reserves its ID. It then reaps the leader and bounds
+pipe collection. The driver lets the supervisor handle an interrupt and
+finish its [independent checks](../../../tests/support/marked/audit.rs).
+The failed-leg record retains fixed check names, success, failure or
+unknown for recorded checks, and available exit codes (negative for a
+signal). If setup stopped before the manifest, effects are unknown.
+A forced kill of the supervisor or machine failure can still interrupt
+recording. An incomplete file cannot qualify.
+
+Before repeating, we fixed the same six primary pairs per shape, same
+warm-ups and order, with Linux first, then macOS. The same whole-run
+exclusions apply. A separate CTest job appeared during the
+[first Mac repeat](macos-replay-excluded.jsonl), including the first
+four-mark pair at 19:58:48 UTC. As before, the complete capture is retained
+and excluded with an appended disposition and digest. We repeated the
+whole Mac schedule after the host was clear. Neither platform pools
+revisions or ratio samples.
+
+[The macOS records](macos-replay.jsonl) and [Linux records](linux-replay.jsonl)
+produce [separate tables](replay-tables.md).
+
+The accepted repeat ran on the same machines on 2026-12-29 UTC. Linux
+ran 19:53–19:56 and macOS 20:03–20:09. The physical host's one-minute
+load was 6.19 before Linux and 5.67 before macOS. No competing build or
+test appeared in the checks around either accepted repeat. The guest's
+one-minute load was 0.04 at the first control.
+
+The main conclusions held. On mixed, macOS again had three slower
+Sweep pairs. Native calls took 66.9% of diagnostic executor time.
+Halving the first stat would save **4.73 ms** in the same model.
+On Linux all six mixed pairs favored the tool. Ordinary file checks
+accounted for 56.8% on mixed and 85.2% on deep. The supplemental mount
+timer applies only to the original revision. The deep paired ratios fell
+to 1.18× on macOS and 9.92× on Linux even though Sweep's median times
+increased on both hosts. This illustrates why the absolute time also
+matters. With 20,001 survivors, the tail after the report was 78% and
+87% of the wait respectively.
 
 ### Work and order fixed before timing
 
@@ -305,6 +371,12 @@ time in seconds. Then take medians. Do not divide aggregated medians.
   executor make these phase shares estimates. Rendering, scheduling,
   allocations and internal tool phases are not independently timed.
   Subtracting a library test from a PTY trial would not isolate them.
+  Also, the [Mac](../../../src/execute/fixtures.rs) and
+  [Linux](../../../src/execute/linux_fixtures.rs) supervisors create a
+  temporary child of `writable` and the diagnostic creates another
+  beneath it. The PTY uses `writable/root`. These two extra components
+  can change the cost of prefix-sensitive work, including Linux mount
+  verification. The selected names under `root` are identical.
 * In the first Linux diagnostics, much of the deep file-check time fell
   outside the nested timers. At 19:21–19:23 UTC the same VM ran three
   more passes per shape. The [additional timer](../../../scripts/perf6a/mount-timer.patch)
@@ -326,6 +398,9 @@ data=docs/research/perf6a
 python3 -B scripts/perf6a/summary.py "$data/macos.jsonl" "$data/linux.jsonl" \
   "$data/linux-mounts.jsonl" "$data/macos-excluded.jsonl" |
   diff -u "$data/tables.md" -
+python3 -B scripts/perf6a/summary.py "$data/macos-replay.jsonl" "$data/linux-replay.jsonl" \
+  "$data/macos-replay-excluded.jsonl" "$data/macos-smoke-stopped.jsonl" |
+  diff -u "$data/replay-tables.md" -
 ```
 
 ## Repeating the confined measurement
@@ -340,7 +415,10 @@ silicon and `sandbox-exec`. Keep other builds and timing jobs idle on
 both host and guest. Leave the checkout and default target directory
 alone until the run finishes. Never widen a failed grant.
 
-Start at the published branch on each host. Use Git, Python 3.11+, tar,
+Start at the published branch on each host with its Git history. The
+commands below reproduce the corrected repeat. The original
+`fd4665c` measurements used the same commands at that earlier revision.
+Use the corrected supervisor for new work. Use Git, Python 3.11+, tar,
 the pinned Rust toolchain and the locked dependencies. The worktree
 name below must be unused. Keep the checkout outside registered temp
 locations like `/var/tmp` so the Linux live-inspection test can select its
@@ -350,7 +428,7 @@ expected text on one line. The removal lab still uses `/var/tmp`.
 
 ```sh
 base=2907cc69f1909741ad9c4ebfef2bec74cf558a98
-measured=fd4665cee5092f5dac918353995f84aa0eafd0ed
+measured=a2bdca8e8db5c94cc6a44c93293f8f0c1d3110ef
 publication=$PWD
 git worktree add --detach ../sweep-perf6a "$measured"
 cd ../sweep-perf6a
@@ -383,7 +461,8 @@ checks the clean test-only delta, applies the
 [freshness and embedded-commit checks](../../../tests/support/release_binary.rs)
 and rechecks the revision and executable hashes at completion. Every run
 prints a new `target/perf6a-…/trials.jsonl` path. Keep each file separately.
-Pass the full file to `summary.py`. A stopped file reports its exclusion.
+Pass the full file to the publication checkout's `summary.py`. A stopped
+file reports its exclusion.
 An interrupted file without a final record cannot produce measurements.
 There are no CI timing jobs or thresholds.
 
@@ -405,6 +484,7 @@ environment where applicable, run the following separately from timing.
 
 ```sh
 cargo test --locked --test marked_folders
+cargo test --locked --release --test marked_folders
 cargo test --locked --test readonly
 cargo test --locked --lib tui::sweep::tests::refresh
 # macOS
@@ -415,10 +495,14 @@ cargo test --locked --lib execute::linux_fixtures -- --nocapture --test-threads=
 cargo test --locked --test linux_sweep_pty -- --ignored --exact release_smoke --nocapture
 ```
 
-On each platform the three harness checks, 25 read-only tests and 38
-refresh-filter tests passed. The measurement-only refresh test stayed
-ignored. macOS logged 17 confined native completions, with its two timing
-tests ignored. Linux logged 14 Landlock-confined completions. Its 18
+On both platforms the original three harness checks and the two added
+checks for incomplete legs and process retirement passed at the repeat
+revision. The latter exercise a mismatched survivor, a failed receipt,
+normal completion, a launcher exiting while a harmless writer retains
+stderr and an interrupt. Both hosts also passed 25 read-only and 38
+refresh-filter tests. On macOS, the measurement-only refresh test stayed
+ignored. macOS logged 17 confined native completions, with its two
+native timing tests ignored. Linux logged 14 Landlock-confined completions. Its 18
 reported passes also include four early returns without local privileged
 mount labs or the mount-change controller. See the
 [separate mount procedure](../../execution.md#linux-mount-fixtures).
@@ -435,3 +519,14 @@ A longer checkout path then wrapped the expected PTY text. The original
 assertion passed in a shorter checkout. No product, policy, confinement
 or test expectation changed. These development checks contribute no
 observations to the tables.
+
+After the first review, the [macOS smoke](macos-smoke-stopped.jsonl) at
+`c9e087d` stopped on the first control. The receipt, removed roots, survivors,
+sentinel and terminal all passed. That harness reported an unknown
+launcher exit and flagged the explorer when group shutdown returned an
+error. A harmless, already exited leader reproduced Darwin's `EPERM` for
+signalling an empty group even with exit status zero. The corrected
+harness requires a zero exit, a completion record emitted after child
+reaping and EOF for normal cleanup. It retains group shutdown for
+abnormal exits and records the launcher status independently. The Linux
+smoke passed at `c9e087d`. Neither host began timed trials there.

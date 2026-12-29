@@ -1475,8 +1475,9 @@ Keep the serial executor. On the UX.4 mixed folder (10,134 entries)
 Sweep took **839 ms** from confirming Delete to the report on macOS
 arm64 APFS and **194 ms** on a Linux arm64 ext4 VM. The median of six
 paired ratios against the system `rm -r` was **1.01×** and **4.11×**
-respectively. The tool starts a new process and provides none of Sweep's
-review, verification, receipt or refresh guarantees.
+respectively. A separate repeat gave **778 ms** and **198 ms** with
+paired ratios of **0.99×** and **3.69×**. The tool starts a new process
+and omits Sweep's review, live checks, receipt and refresh.
 
 Start with [PERF.6b](https://github.com/ziflex/sweep/issues/124). The
 Mac spent about two thirds of diagnostic executor time in `unlinkat`.
@@ -1485,10 +1486,11 @@ On Linux measure path and allocation costs in live mount verification
 first, especially on deep trees. With a small selection and 20,001
 survivors, refresh dominated on both hosts. Study that wait separately.
 
-See the [decision, raw trials and replay instructions](research/perf6a/README.md)
-and [generated tables](research/perf6a/tables.md) for variation, phase
-budgets and the excluded busy-host run. These are exploratory measurements
-of the unchanged executor. The comparison sets no release gate.
+See the [decision, raw trials and replay instructions](research/perf6a/README.md),
+[original tables](research/perf6a/tables.md) and
+[repeat tables](research/perf6a/replay-tables.md) for variation, phase
+budgets and two excluded Mac runs. These are exploratory measurements of
+the unchanged executor. The comparison sets no release gate.
 
 ## Background refresh
 
