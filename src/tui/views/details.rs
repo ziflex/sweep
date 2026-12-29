@@ -240,6 +240,10 @@ pub fn fields(app: &App, id: NodeId) -> Vec<(&'static str, String)> {
         ));
     }
 
+    if app.needs_tree(app.view) {
+        v.extend(tree_fields(app, id));
+    }
+
     if n.mount_point() {
         v.push(("Mount point", "yes".into()));
     }
@@ -281,6 +285,66 @@ pub fn fields(app: &App, id: NodeId) -> Vec<(&'static str, String)> {
         }
     }
     v
+}
+
+fn tree_fields(app: &App, id: NodeId) -> Vec<(&'static str, String)> {
+    use crate::report::TreeStatus;
+
+    let Some(tree) = app.tree_time(id) else {
+        return vec![(
+            "Tree modified",
+            app.tree_notice().unwrap_or("unavailable").into(),
+        )];
+    };
+
+    let source = if app.view == crate::tui::View::Search {
+        app.search.age.source()
+    } else {
+        app.filter.age.source()
+    };
+
+    let mut fields = vec![("Age source", source.label().into())];
+
+    if let Some(node) = tree.contributor {
+        let reference = app
+            .result()
+            .map_or(0, |r| crate::report::age::timestamp_ns(r.info().started));
+        fields.push((
+            "Tree modified",
+            format!(
+                "{} · {}",
+                tree.status.label(),
+                time(node.mtime_ns(), reference)
+            ),
+        ));
+
+        let path = if node.id() == id && node.is_dir() {
+            "this directory".into()
+        } else {
+            let mut path = Vec::new();
+            node.path_bytes(&mut path);
+            text::display(&path)
+        };
+
+        fields.push(("Contributor", path));
+    } else {
+        fields.push(("Tree modified", "unknown".into()));
+    }
+
+    let coverage = match tree.status {
+        TreeStatus::Known => "Latest modification on this entry or a scanned descendant.",
+        TreeStatus::Partial => {
+            "Latest observed modification only. Missing times, unread or skipped entries may hide a newer change."
+        }
+        TreeStatus::Unknown => "No usable modification time was observed in this tree.",
+    };
+
+    fields.push(("Time coverage", coverage.into()));
+    fields.push((
+        "Meaning",
+        "Modification times cannot establish last access, use or whether to delete.".into(),
+    ));
+    fields
 }
 
 /// Width of the label column.

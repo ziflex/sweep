@@ -1413,3 +1413,145 @@ fn age_edits_use_no_provider_reads_and_survive_mandatory_refresh() {
     t.chars("c");
     assert_eq!(t.app().highlighted(), Some(node(&t, "/r/keep")));
 }
+
+#[test]
+fn tree_times_are_read_free_and_wait_for_a_fresh_projection() {
+    use crate::report::AgeSource;
+
+    for behavior in [Behavior::Remove, Behavior::Unknown] {
+        let fs = Arc::new(MemFs::new());
+        fs.file("/r/build/output", 4096, 8192)
+            .file("/r/keep", 100, 100)
+            .set_mtime("/r", 1)
+            .set_mtime("/r/build", 1)
+            .set_mtime("/r/build/output", i64::MAX)
+            .set_mtime("/r/keep", 1);
+        let Case { mut t, calls, .. } = fixture_case(fs.clone(), behavior, false);
+        assert!(t.settle());
+        let reads = fs.stats.reads.load(Ordering::SeqCst);
+        let selected = t.app().selection.clone();
+        let old = t.app().data.as_ref().unwrap().clone();
+        let root = node(&t, "/r");
+        let output = node(&t, "/r/build/output");
+        assert_eq!(selected.set, [node(&t, "/r/build")].into());
+        t.chars("sss");
+        assert!(t.settle());
+        let times = t
+            .app()
+            .explorer
+            .listing
+            .as_ref()
+            .unwrap()
+            .key
+            .tree
+            .clone()
+            .unwrap();
+        assert_eq!(
+            times
+                .get(&old.result, root)
+                .unwrap()
+                .contributor
+                .unwrap()
+                .id(),
+            output
+        );
+        t.chars("Si");
+        t.key(KeyCode::End);
+        assert!(t.render().contains("Time coverage"));
+        t.key(KeyCode::Esc);
+        t.chars("f");
+        t.key(KeyCode::Up);
+        t.key(KeyCode::Up);
+        t.key(KeyCode::Right);
+        t.chars("7d");
+        t.key(KeyCode::Enter);
+        let age = t.app().filter.age;
+        assert_eq!(age.source(), AgeSource::Tree);
+        assert_eq!(
+            t.app().explorer.listing.as_ref().unwrap().rows,
+            [node(&t, "/r/keep")]
+        );
+        t.chars("5f7d");
+        t.key(KeyCode::Right);
+        t.key(KeyCode::Enter);
+        t.chars("sssS");
+        assert!(t.settle());
+        t.chars("i");
+        t.key(KeyCode::End);
+        assert!(t.render().contains("Tree modified"));
+        t.key(KeyCode::Esc);
+        t.chars("c2c");
+        assert!(t.settle());
+        assert_eq!(t.app().selection.set, selected.set);
+        assert_eq!(t.app().selection.local, selected.local);
+        assert_eq!(t.app().selection.totals, selected.totals);
+        assert_eq!(t.app().result().unwrap().totals(), old.result.totals());
+        let after = fs.stats.reads.load(Ordering::SeqCst);
+        println!(
+            "Tree mode provider reads {reads} -> {after}, {} selected bytes",
+            selected.totals.allocated
+        );
+        assert_eq!(after, reads);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Keep both views in tree order while the fake adapter returns
+        // either confirmed removal or an uncertain result.
+        let mut gate = blocked(&mut t, &fs);
+        t.render();
+        t.key(KeyCode::Esc);
+        t.send(Msg::Answer(query::Answer {
+            generation: old.generation,
+            id: 1,
+            output: query::Output::TreeTimes(times.clone()),
+        }));
+        assert!(t.app().provisional());
+        assert!(t.app().tree_time(root).is_none());
+        assert!(t.app().explorer.listing.is_none());
+        assert!(t.render().contains("Tree modified pending refresh"));
+        t.chars("5f7d");
+        t.key(KeyCode::Right);
+        t.key(KeyCode::Enter);
+        assert!(t.app().search.list.rows.is_none());
+        assert!(t.app().highlighted().is_none());
+        assert!(t.render().contains("Tree modified pending refresh"));
+
+        fs.set_mtime("/r/keep", i64::MAX);
+        gate.release();
+        assert!(t.settle());
+        let fresh = t.app().result().unwrap().clone();
+        assert!(!times.belongs_to(&fresh));
+        assert_eq!(t.app().search.age, age);
+        assert!(
+            !t.app()
+                .search
+                .list
+                .rows
+                .as_ref()
+                .unwrap()
+                .rows
+                .contains(&node(&t, "/r/keep"))
+        );
+        let winner = t
+            .app()
+            .tree_time(node(&t, "/r"))
+            .unwrap()
+            .contributor
+            .unwrap();
+        // The fake removes the file even when it loses the observation.
+        assert!(fresh.entry_points().find(b"/r/build/output").is_none());
+        assert_eq!(winner.id(), node(&t, "/r/keep"));
+        t.chars("2");
+        assert!(
+            t.app()
+                .explorer
+                .listing
+                .as_ref()
+                .unwrap()
+                .key
+                .tree
+                .as_ref()
+                .unwrap()
+                .belongs_to(&fresh)
+        );
+    }
+}

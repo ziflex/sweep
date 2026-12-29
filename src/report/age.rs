@@ -1,12 +1,31 @@
 //! Relative bounds belong to the view. Resolve them once per query against
 //! the immutable scan start, including when a rescan replaces the tree.
 
+use super::{TreeStatus, TreeTime};
 use crate::storage::Node;
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgeSource {
+    #[default]
+    Entry,
+    Tree,
+}
+
+impl AgeSource {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Entry => "Entry",
+            Self::Tree => "Tree",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct AgeFilter {
+    source: AgeSource,
     older: Option<Span>,
     newer: Option<Span>,
 }
@@ -22,7 +41,19 @@ impl AgeFilter {
             return Err(AgeError::Range);
         }
 
-        Ok(Self { older, newer })
+        Ok(Self {
+            source: AgeSource::Entry,
+            older,
+            newer,
+        })
+    }
+
+    pub fn with_source(self, source: AgeSource) -> Self {
+        Self { source, ..self }
+    }
+
+    pub fn source(self) -> AgeSource {
+        self.source
     }
 
     pub fn active(self) -> bool {
@@ -40,6 +71,7 @@ impl AgeFilter {
     pub(crate) fn at(self, started: SystemTime) -> Cutoffs {
         let reference = timestamp_ns(started);
         Cutoffs {
+            source: self.source,
             before: self.older.map(|span| reference - span.nanos()),
             after: self.newer.map(|span| reference - span.nanos()),
         }
@@ -110,37 +142,75 @@ impl fmt::Display for Span {
     }
 }
 
+/// Indeterminate rows only. A partial observation can also be decisive.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Indeterminate {
+    pub unknown: usize,
+    pub partial: usize,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Cutoffs {
+    source: AgeSource,
     before: Option<i128>,
     after: Option<i128>,
 }
 
 impl Cutoffs {
     /// Call only after the view's other eligibility checks.
-    pub(crate) fn accepts(self, node: &Node<'_>, unknown: &mut usize) -> bool {
-        match self.compare(node.has_meta(), node.mtime_ns()) {
+    #[inline]
+    pub(crate) fn accepts(
+        &self,
+        node: &Node<'_>,
+        tree: Option<TreeTime<'_>>,
+        counts: &mut Indeterminate,
+    ) -> bool {
+        if self.before.is_none() && self.after.is_none() {
+            return true;
+        }
+
+        let outcome = match self.source {
+            AgeSource::Entry => self.compare(node.has_meta(), node.mtime_ns()),
+            AgeSource::Tree => self.decide(
+                tree.and_then(TreeTime::mtime_ns),
+                tree.is_some_and(|v| v.status == TreeStatus::Partial),
+            ),
+        };
+
+        match outcome {
             Outcome::Match => true,
             Outcome::Outside => false,
             Outcome::Unknown => {
-                *unknown += 1;
+                counts.unknown += 1;
+                false
+            }
+            Outcome::Partial => {
+                counts.partial += 1;
                 false
             }
         }
     }
 
-    fn compare(self, has_meta: bool, mtime: i64) -> Outcome {
+    fn compare(&self, has_meta: bool, mtime: i64) -> Outcome {
+        self.decide((has_meta && mtime != 0).then_some(mtime), false)
+    }
+
+    fn decide(&self, observed: Option<i64>, partial: bool) -> Outcome {
         if self.before.is_none() && self.after.is_none() {
             return Outcome::Match;
         }
 
-        if !has_meta || mtime == 0 {
+        let Some(time) = observed.map(i128::from) else {
             return Outcome::Unknown;
-        }
+        };
 
-        let time = i128::from(mtime);
-
-        if self.before.is_some_and(|cut| time >= cut) || self.after.is_some_and(|cut| time <= cut) {
+        // A lower bound can rule out "older" or prove "newer". It can
+        // never prove that every entry predates a cutoff.
+        if self.before.is_some_and(|cut| time >= cut) {
+            Outcome::Outside
+        } else if partial && (self.before.is_some() || self.after.is_some_and(|cut| time <= cut)) {
+            Outcome::Partial
+        } else if self.after.is_some_and(|cut| time <= cut) {
             Outcome::Outside
         } else {
             Outcome::Match
@@ -153,6 +223,7 @@ enum Outcome {
     Match,
     Outside,
     Unknown,
+    Partial,
 }
 
 /// Even the full u64 seconds range of a Duration fits in signed i128 nanos.
@@ -232,5 +303,65 @@ mod tests {
             .at(past);
         assert_eq!(huge.compare(true, i64::MIN), Outside);
         assert_eq!(older.compare(true, i64::MIN), Match);
+    }
+
+    #[test]
+    fn lower_bounds_prove_only_strict_recency_or_failure_of_an_older_bound() {
+        use Outcome::*;
+        let start = UNIX_EPOCH + Duration::from_secs(1_769_860_800);
+        let t = i64::try_from(timestamp_ns(start)).unwrap();
+        let day = 86_400_000_000_000;
+
+        let bounds = |older, newer| {
+            AgeFilter::parse(older, newer)
+                .unwrap()
+                .with_source(AgeSource::Tree)
+                .at(start)
+        };
+
+        let older = bounds(Some("7d"), None);
+        let newer = bounds(None, Some("7d"));
+        let range = bounds(Some("7d"), Some("30d"));
+        let unbounded = bounds(None, None);
+
+        for (days, gap, expected) in [
+            (19, false, [Match, Outside, Match]),
+            (7, false, [Outside, Outside, Outside]),
+            (1, false, [Outside, Match, Outside]),
+            (19, true, [Partial, Partial, Partial]),
+            (7, true, [Outside, Partial, Outside]),
+            (1, true, [Outside, Match, Outside]),
+        ] {
+            let time = Some(t - days * day);
+            assert_eq!([older, newer, range].map(|c| c.decide(time, gap)), expected);
+            assert_eq!(unbounded.decide(time, gap), Match);
+        }
+
+        for bound in [older, newer, range] {
+            assert_eq!(bound.decide(None, false), Unknown);
+        }
+
+        assert_eq!(unbounded.decide(None, false), Match);
+        assert_eq!(newer.decide(Some(t + 1), true), Match);
+
+        for offset in [-1, 0, 1] {
+            let a = Some(t - 7 * day + offset);
+            let b = Some(t - 30 * day + offset);
+            assert_eq!(
+                older.decide(a, true),
+                if offset < 0 { Partial } else { Outside }
+            );
+            assert_eq!(
+                newer.decide(a, true),
+                if offset > 0 { Match } else { Partial }
+            );
+            assert_eq!(
+                range.decide(a, true),
+                if offset < 0 { Partial } else { Outside }
+            );
+            assert_eq!(range.decide(b, true), Partial);
+            assert_eq!(range.decide(b, false) == Match, offset > 0);
+            assert_eq!(range.decide(a, false) == Match, offset < 0);
+        }
     }
 }

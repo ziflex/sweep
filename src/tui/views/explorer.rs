@@ -1,6 +1,7 @@
 //! The directory explorer, and the entry row shared by every list.
 
 use super::{Theme, completeness};
+use crate::report::TreeStatus;
 use crate::storage::{NodeId, State};
 use crate::tui::app::{App, InputKind, Mode};
 use crate::tui::state::kind_label;
@@ -19,6 +20,7 @@ pub(super) struct Cols {
     pub extra: bool,
     /// Width of the label column (0 = none).
     pub label: usize,
+    pub tree: usize,
 }
 
 pub(super) const SIZE_W: usize = 11;
@@ -39,6 +41,7 @@ impl Cols {
             kind: w >= 52,
             extra: w >= 100,
             label: 0,
+            tree: 0,
         }
     }
 
@@ -53,6 +56,16 @@ impl Cols {
         if labels && !app.provisional() && w >= 80 {
             c.label = if w >= 120 { 22 } else { 16 };
         }
+
+        if app.needs_tree(app.view) {
+            c.tree = if w < 60 { 11 } else { 18 };
+            c.extra = w >= 135;
+
+            if w < 92 {
+                c.label = 0;
+            }
+        }
+
         c
     }
 
@@ -73,6 +86,11 @@ impl Cols {
         if self.extra {
             used += 21;
         }
+
+        if self.tree > 0 {
+            used += self.tree + 1;
+        }
+
         w.saturating_sub(used).max(4)
     }
 
@@ -99,6 +117,15 @@ impl Cols {
                 text::pad("Modified", 10)
             ));
         }
+
+        if self.tree > 0 {
+            s.push_str(if self.tree == 11 {
+                " Tree (UTC)"
+            } else {
+                " Tree modified"
+            });
+        }
+
         s
     }
 }
@@ -258,6 +285,26 @@ pub(super) fn entry_line(
             row.secondary,
         ));
     }
+
+    if cols.tree > 0 {
+        let (value, style) = match app.tree_time(id) {
+            Some(time) if let Some(ns) = time.mtime_ns() => {
+                let date = text::date(ns);
+
+                if time.status == TreeStatus::Known {
+                    (date, row.secondary)
+                } else if cols.tree == 11 {
+                    (format!("≥{date}"), row.warning)
+                } else {
+                    (format!("{date} partial"), row.warning)
+                }
+            }
+            _ => ("unknown".into(), row.warning),
+        };
+
+        spans.push(Span::styled(format!(" {value}"), style));
+    }
+
     row.finish(Line::from(spans), w)
 }
 
@@ -315,6 +362,13 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
         body.height.saturating_sub(1),
     );
     let Some(l) = app.explorer.listing.as_ref() else {
+        if let Some(msg) = app.tree_notice() {
+            f.render_widget(
+                Paragraph::new(Span::styled(format!(" {msg}"), t.warn())),
+                list,
+            );
+        }
+
         return;
     };
     if l.rows.is_empty() {

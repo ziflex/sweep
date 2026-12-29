@@ -763,6 +763,7 @@ tui::sweep::tests::refresh::removed_nested_tree_also_hides_its_matching_excluded
 tui::sweep::tests::refresh::unavailable_home_preserves_explicit_scope_on_mandatory_refresh
 tui::sweep::tests::refresh::search_details_never_transfer_to_a_replacement_or_the_next_match
 tui::sweep::tests::refresh::temporary_measure_for_shared_allocations_respects_later_input
+tui::sweep::tests::refresh::tree_times_are_read_free_and_wait_for_a_fresh_projection
 tui::sweep::tests::refresh::volume_figures_require_a_fresh_lookup_after_manual_sweep
 tui::sweep::tests::remaining::both_reviews_use_only_the_snapshot
 tui::sweep::tests::remaining::direct_root_uses_its_recorded_parent_mode
@@ -847,4 +848,8 @@ execute::mount_paths::tests::unresolved_conflicting_and_hidden_views_fail_closed
 
 A modification-age Validate duration unit conversions, checked arithmetic, signed timestamps, sentinel handling and strict cutoffs without reading the clock.
 report::age::tests::duration_grammar_and_ranges
+report::age::tests::lower_bounds_prove_only_strict_recency_or_failure_of_an_older_bound
 report::age::tests::strict_cutoffs_and_unknown_times
+
+A tree-time Check reverse arena indexing, deterministic winner IDs, local gaps, cancellation and scan identity on synthetic records.
+report::tree_time::tests::fold_uses_preorder_and_binds_gaps_and_winners_to_one_scan

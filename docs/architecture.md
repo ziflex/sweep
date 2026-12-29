@@ -762,7 +762,7 @@ main thread: crossbeam select! over ──┬─ input thread (crossterm poll/re
    only while a scan runs)            │    events bounded 16, progress bounded 1 latest-wins
                                       ├─ query thread: search / largest files /
                                       │    selection accounting / classification /
-                                      │    review queries / scan diagnostics
+                                      │    review queries / scan diagnostics / tree times
                                       │    (cancellable, latest-wins per kind)
                                       ├─ live Review inspection (read-only)
                                       ├─ manual Sweep (one job, sampled progress, result)
@@ -1505,10 +1505,11 @@ presentation options and the current row/detail caches. Candidate handles and
 is needed during construction but is not retained by the plan. A plan retains
 its scan until its last owner (review or background work) is dropped.
 
-The existing query worker has eight fixed latest-wins slots for search, files,
-storage selection, classification, plan preparation, review rows, review
-accounting and scan diagnostics. Requests own immutable Arc
-handles and selection snapshots. Results carry query IDs and scan binding;
+The query worker keeps the latest request in each of nine slots for search,
+largest files, storage selection, classification, plan preparation, review
+rows, review accounting, scan diagnostics and tree times. The shared answer
+channel holds up to eight results. Requests own immutable `Arc` handles and
+selection snapshots. Results carry query IDs and scan binding;
 review rows/accounting also carry plan identity and selection revision. Row
 state is shared by candidate rendering, inspection and selection. A refresh
 can retain rows for the current plan, options and membership. Selected-only

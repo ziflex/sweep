@@ -35,6 +35,7 @@ pub(crate) use sweep::Affirmed;
 pub use sweep::Projection;
 pub mod terminal;
 pub mod text;
+mod tree_time;
 pub mod views;
 pub use views::Theme;
 
@@ -748,7 +749,10 @@ impl Harness {
         self.pump_until(Duration::from_secs(20), |a| {
             a.phase == app::Phase::Browsing
                 && a.data.as_ref().is_some_and(|d| d.volumes.is_some())
-                && !a.data.as_ref().is_some_and(|d| d.analysis.pending())
+                && !a
+                    .data
+                    .as_ref()
+                    .is_some_and(|d| d.analysis.pending() || d.tree.pending().is_some())
                 && a.files.list.pending.is_none()
                 && a.search.list.pending.is_none()
                 && a.selection.pending.is_none()
@@ -825,6 +829,7 @@ mod tests {
             min_size: 0,
             home: "/home/u".into(),
             age: Default::default(),
+            sort: Default::default(),
             theme: crate::tui::Theme::Mono,
             platform: crate::platform::Platform::Darwin,
         };

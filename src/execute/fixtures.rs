@@ -1157,6 +1157,7 @@ fn explorer_for(scope: &Path, home: &Path, reader: Reader) -> crate::tui::Harnes
         min_size: 0,
         home: home.to_owned().into(),
         age: Default::default(),
+        sort: Default::default(),
         theme: crate::tui::Theme::Mono,
         platform: crate::platform::Platform::Darwin,
     };

@@ -1670,3 +1670,6 @@ fn a_small_requested_root_does_not_create_empty_context_under_another_root() {
     assert_eq!(covered.path, "/r/a/small");
     assert!(!covered.age_context);
 }
+
+#[path = "support/tree_time.rs"]
+mod tree_time;

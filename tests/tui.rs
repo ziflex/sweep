@@ -50,6 +50,7 @@ fn config(roots: &[&str]) -> Config {
         min_size: 0,
         home: "/home/u".into(),
         age: Default::default(),
+        sort: Default::default(),
         theme: sweep::tui::Theme::Mono,
         platform: sweep::platform::Platform::Darwin,
     }
@@ -2267,6 +2268,55 @@ fn details_panel_focus_scrolls_instead_of_moving() {
     t.key(KeyCode::Char('j'));
     assert_ne!(highlighted_path(&t), before, "unfocused: j moves");
     assert_eq!(t.app().details_scroll, 0, "a new entry starts at the top");
+}
+
+fn check_first_tree_sort_focus(view: View) {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/a/f", 30, 30).file("/r/b/f", 20, 20);
+
+    for cached in [true, false] {
+        let mut t = golden_ready(&fs, &["/r"], 120, 14);
+
+        if view == View::Search {
+            t.chars("5/>1");
+            t.key(KeyCode::Enter);
+            assert!(t.settle());
+        }
+
+        // Warm up the shared table, then return to size order.
+        if cached {
+            t.chars("sss");
+            assert!(t.settle());
+            t.chars("sss");
+            assert!(t.settle());
+        }
+
+        t.chars("ss");
+        assert!(t.settle());
+        t.chars("I");
+        assert!(t.app().details_focus);
+        let before = highlighted_path(&t);
+
+        t.chars("s");
+        assert!(t.settle());
+        assert!(t.render().contains("tree modified ↓"));
+        assert_eq!(highlighted_path(&t), before);
+
+        t.key(KeyCode::Down);
+        assert_eq!(highlighted_path(&t), before, "{view:?}, cached={cached}");
+        assert!(t.app().details && t.app().details_focus);
+        assert_eq!(t.app().details_scroll, 1);
+    }
+}
+
+#[test]
+fn explorer_keeps_details_on_first_tree_sort() {
+    check_first_tree_sort_focus(View::Explorer);
+}
+
+#[test]
+fn search_keeps_details_on_first_tree_sort() {
+    check_first_tree_sort_focus(View::Search);
 }
 
 fn check_directory_scroll(t: &mut Harness, dir: &str, hidden: usize) {

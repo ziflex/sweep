@@ -259,6 +259,15 @@ pub(super) fn render_search(f: &mut Frame<'_>, app: &App, t: Theme, context: Rec
     };
     header(f, t, body, cols, "Path");
     let area = list_area(body, 1);
+
+    if let Some(msg) = app.tree_notice() {
+        f.render_widget(
+            Paragraph::new(Span::styled(format!(" {msg}"), t.warn())),
+            area,
+        );
+        return;
+    }
+
     match &s.list.rows {
         Some(r) if r.rows.is_empty() => f.render_widget(
             Paragraph::new(Span::styled(" (no match in this scan)", t.dim())),

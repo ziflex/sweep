@@ -13,8 +13,8 @@
             │ Unclassified only: no                                │
             │ Older than:                                          │
             │ Newer than:                                          │
+            │ Age fields: ← [Entry]  Tree →                        │
             └──────────────────────────────────────────────────────┘
-
 
 
 
