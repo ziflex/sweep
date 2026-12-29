@@ -2269,6 +2269,95 @@ fn details_panel_focus_scrolls_instead_of_moving() {
     assert_eq!(t.app().details_scroll, 0, "a new entry starts at the top");
 }
 
+fn check_directory_scroll(t: &mut Harness, dir: &str, hidden: usize) {
+    assert_eq!(highlighted_path(t), dir);
+    t.key(KeyCode::End);
+    let end = t.render();
+    let status = end.lines().nth_back(1).unwrap();
+    assert!(
+        end.contains("Directory time Own modification time only.")
+            && end.contains("Editing a nested file can")
+            && end.contains("leave this unchanged.")
+            && status.ends_with(&format!("↑{hidden}")),
+        "{end}"
+    );
+    t.key(KeyCode::PageDown);
+    assert_eq!(t.render(), end);
+
+    t.key(KeyCode::Home);
+    let top = t.render();
+    let status = top.lines().nth_back(1).unwrap();
+    assert!(
+        top.contains("│Path") && status.ends_with(&format!("↓{hidden} more")),
+        "{top}"
+    );
+    assert_eq!(t.app().details_scroll, 0);
+    assert_eq!(highlighted_path(t), dir);
+}
+
+fn check_age_panel_end(view: View) {
+    let mut t = golden_ready(&deep(), &["/r"], 120, 14);
+    let dir = highlighted_path(&t);
+
+    if view == View::Search {
+        t.chars("5/very-long-directory");
+        t.key(KeyCode::Enter);
+        assert!(t.settle());
+    }
+
+    // The directory wraps to 22 lines in the panel. Eight fit without
+    // the age row and seven with it.
+    assert_eq!(t.app().view, view);
+    t.chars("I");
+    assert!(t.app().details_focus);
+    assert_eq!(t.app().list_height(), 9);
+    check_directory_scroll(&mut t, &dir, 14);
+    t.key(KeyCode::Esc);
+
+    t.chars("f");
+    t.key(KeyCode::Up); // Newer than is the last field in both views.
+    t.chars("1w");
+    t.key(KeyCode::Enter);
+    assert!(t.settle());
+    t.chars("I");
+    assert!(t.app().details_focus);
+    assert!(t.render().contains("Age <1w"));
+    assert_eq!(t.app().list_height(), 8);
+    check_directory_scroll(&mut t, &dir, 15);
+    t.key(KeyCode::PageDown);
+    assert_eq!(t.app().details_scroll, 7);
+
+    // The modal covers the summary and has ten text rows. Resizing at
+    // the end must clamp to its last page without losing the entry.
+    t.key(KeyCode::End);
+    t.resize(119, 14);
+    assert_eq!(t.app().mode, Mode::Details);
+    assert_eq!(t.app().details_scroll, 8);
+    t.key(KeyCode::Home);
+    check_directory_scroll(&mut t, &dir, 8);
+    t.resize(120, 14);
+    assert!(t.app().details && t.app().details_focus);
+    check_directory_scroll(&mut t, &dir, 15);
+
+    t.key(KeyCode::Esc);
+    t.chars("c");
+    assert!(t.settle());
+    t.chars("I");
+    assert!(!t.render().contains("Age <1w"));
+    assert_eq!(t.app().list_height(), 9);
+    check_directory_scroll(&mut t, &dir, 14);
+}
+
+#[test]
+fn explorer_age_panel_reaches_last_line() {
+    check_age_panel_end(View::Explorer);
+}
+
+#[test]
+fn search_age_panel_reaches_last_line() {
+    check_age_panel_end(View::Search);
+}
+
 #[test]
 fn details_list_every_error() {
     let fs = deep();

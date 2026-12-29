@@ -33,8 +33,14 @@ use ratatui::widgets::{Block, Paragraph};
 pub const MIN_WIDTH: u16 = 40;
 pub const MIN_HEIGHT: u16 = 10;
 
-/// Width from which details are a side panel.
+/// Width of the Details side panel.
 pub const PANEL_WIDTH: u16 = 46;
+
+struct ListLayout {
+    age_row: Option<Rect>,
+    main: Rect,
+    panel: Option<Rect>,
+}
 
 pub(super) fn body_rect(area: Rect) -> Rect {
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
@@ -42,6 +48,41 @@ pub(super) fn body_rect(area: Rect) -> Rect {
     }
     let content = footer::layout(area).content;
     Rect::new(content.x, content.y + 2, content.width, content.height - 2)
+}
+
+/// The age summary spans both the list and Details. Reserve it before
+/// splitting the body so drawing and paging use the same height.
+fn list_layout(app: &App, view: View, mut main: Rect) -> ListLayout {
+    let show_age = match view {
+        View::Explorer => app.filter.age.active(),
+        View::Search => app.search.age.active(),
+        _ => false,
+    };
+
+    let age_row = if show_age && main.height > 0 {
+        let row = Rect { height: 1, ..main };
+        main.y += 1;
+        main.height -= 1;
+        Some(row)
+    } else {
+        None
+    };
+
+    let show_panel = view == app.view && app.details && app.details_as_panel();
+
+    let panel = if show_panel && app.inspected().is_some() {
+        let width = PANEL_WIDTH.min(main.width / 2);
+        main.width -= width;
+        Some(Rect::new(main.right(), main.y, width, main.height))
+    } else {
+        None
+    };
+
+    ListLayout {
+        age_row,
+        main,
+        panel,
+    }
 }
 
 /// List rows for a view (also its page size).
@@ -53,15 +94,17 @@ pub(super) fn list_rows_for(app: &App, view: View) -> usize {
     if view == View::Review {
         return review::layout_for_app(app).rows.height as usize;
     }
-    let body = body_rect(Rect::new(0, 0, app.size.0, app.size.1)).height as usize;
+
+    let body = body_rect(Rect::new(0, 0, app.size.0, app.size.1));
+    let height = usize::from(list_layout(app, view, body).main.height);
+
     let extra = match view {
         View::Overview => overview::HEADER_LINES + 1,
         View::Selection => lists::SELECTION_HEADER_LINES + 1,
-        View::Explorer if app.filter.age.active() => 2,
-        View::Search if app.search.age.active() => 2,
         _ => 1,
     };
-    body.saturating_sub(extra).max(1)
+
+    height.saturating_sub(extra).max(1)
 }
 
 /// Draws the whole screen.
@@ -203,17 +246,16 @@ fn render_browsing(
             });
         }
     } else {
-        let body = age_summary(f, app, t, body);
+        let ListLayout {
+            age_row,
+            main,
+            panel,
+        } = list_layout(app, app.view, body);
 
-        let (main, panel) = if app.details && app.details_as_panel() && app.inspected().is_some() {
-            let pw = PANEL_WIDTH.min(w / 2);
-            (
-                Rect::new(body.x, body.y, w - pw, body.height),
-                Some(Rect::new(body.x + w - pw, body.y, pw, body.height)),
-            )
-        } else {
-            (body, None)
-        };
+        if let Some(row) = age_row {
+            age_summary(f, app, t, row);
+        }
+
         match app.view {
             View::Overview => overview::render(f, app, t, context, main),
             View::Explorer => explorer::render(f, app, t, context, main),
@@ -223,6 +265,7 @@ fn render_browsing(
             View::Artifacts => artifacts::render(f, app, t, context, main),
             View::Review => {}
         }
+
         if let (Some(p), Some(id)) = (panel, app.inspected()) {
             let counts = details::render_panel(f, app, t, p, id);
             if app.mode == Mode::Normal {
@@ -757,15 +800,13 @@ fn editor(label: &str, input: &str, width: usize) -> String {
     format!("{label}{}▏", text::fit_left(&value, space))
 }
 
-/// Reserve a line above the list, separate from coverage, query text,
-/// selection totals and transient messages.
-fn age_summary(f: &mut Frame<'_>, app: &App, t: Theme, body: Rect) -> Rect {
+fn age_summary(f: &mut Frame<'_>, app: &App, t: Theme, row: Rect) {
     let (age, unknown) = match app.view {
-        View::Explorer if app.filter.age.active() => (
+        View::Explorer => (
             app.filter.age,
             app.explorer.listing.as_ref().map(|l| l.unknown_mtime),
         ),
-        View::Search if app.search.age.active() => {
+        View::Search => {
             let list = &app.search.list;
             let count = list
                 .rows
@@ -774,7 +815,7 @@ fn age_summary(f: &mut Frame<'_>, app: &App, t: Theme, body: Rect) -> Rect {
                 .map(|r| r.unknown_mtime);
             (app.search.age, count)
         }
-        _ => return body,
+        _ => return,
     };
 
     let mut summary = String::from(" Age");
@@ -792,26 +833,17 @@ fn age_summary(f: &mut Frame<'_>, app: &App, t: Theme, body: Rect) -> Rect {
         _ => String::new(),
     };
 
-    let room = usize::from(body.width).saturating_sub(text::width(&suffix));
+    let room = usize::from(row.width).saturating_sub(text::width(&suffix));
     let mut label = format!("{}{suffix}", text::fit(&summary, room));
 
-    if body.width < 80
-        && text::width(&label) + 8 <= usize::from(body.width)
+    if row.width < 80
+        && text::width(&label) + 8 <= usize::from(row.width)
         && app.mode == Mode::Normal
     {
         label.push_str(" · f age");
     }
 
-    f.render_widget(
-        Paragraph::new(Span::styled(label, t.bold())),
-        Rect { height: 1, ..body },
-    );
-
-    Rect {
-        y: body.y + 1,
-        height: body.height.saturating_sub(1),
-        ..body
-    }
+    f.render_widget(Paragraph::new(Span::styled(label, t.bold())), row);
 }
 
 fn filter_form(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, form: &Form) {
