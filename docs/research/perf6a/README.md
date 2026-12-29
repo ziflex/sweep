@@ -110,7 +110,7 @@ separate median in milliseconds.
 
 | Host | Enter to report | Report to fresh | Enter to fresh |
 |---|---:|---:|---:|
-| macOS | 7.67 → 6.72 | 0.99 → 20.86 | 8.77 → 27.46 |
+| macOS | 7.67 → 6.72 | 0.99 → 20.86 | 8.77 → 27.45 |
 | Linux | 2.94 → 2.75 | 0.42 → 15.17 | 3.42 → 17.99 |
 
 On the larger surviving scope the median fraction of the wait after the
@@ -216,9 +216,9 @@ recording. An incomplete file cannot qualify.
 
 Before repeating, we fixed the same six primary pairs per shape, same
 warm-ups and order, with Linux first, then macOS. The same whole-run
-exclusions apply. A separate CTest job appeared during the
-[first Mac repeat](macos-replay-excluded.jsonl), including the first
-four-mark pair at 19:58:48 UTC. As before, the complete capture is retained
+exclusions apply. We observed a separate CTest job at 19:58:41 and
+19:58:48 UTC during the four-mark workload in the
+[first Mac repeat](macos-replay-excluded.jsonl). The complete capture is retained
 and excluded with an appended disposition and digest. We repeated the
 whole Mac schedule after the host was clear. Neither platform pools
 revisions or ratio samples.
