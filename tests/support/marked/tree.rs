@@ -191,6 +191,11 @@ impl Manifest {
     }
 
     pub fn check(&self, wd: &Path, removed: bool) {
+        self.survivors(wd, removed);
+        self.targets(wd, removed);
+    }
+
+    pub fn survivors(&self, wd: &Path, removed: bool) {
         let root = wd.join("root");
         assert_eq!(directory(&root), self.root);
         assert_eq!(directory(&wd.join("home")), self.home);
@@ -211,6 +216,10 @@ impl Manifest {
         for (i, id) in self.remainder.iter().enumerate() {
             assert_eq!(&Identity::read(&wd.join(remainder(i)), b"s", 1), id);
         }
+    }
+
+    pub fn targets(&self, wd: &Path, removed: bool) {
+        let root = wd.join("root");
 
         for target in self.shape.roots {
             let path = wd.join(target);

@@ -3,11 +3,15 @@ from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
+import signal
+import subprocess
 from tempfile import TemporaryDirectory
 from statistics import median
 import unittest
+from unittest.mock import patch
 
 import protocol
+import run
 import summary
 
 
@@ -167,6 +171,55 @@ class Summary(unittest.TestCase):
             path.write_bytes(b" " + raw + line(note))
             with self.assertRaises(ValueError):
                 summary.read(path)
+
+    def test_errors_keep_independent_results_but_no_private_output(self):
+        self.assertEqual(protocol.reason(ValueError("private text")), "ValueError")
+        with self.assertRaises(protocol.CheckFailed) as error:
+            protocol.require(False, "wrong counts")
+        self.assertEqual(protocol.reason(error.exception), "wrong counts")
+        slot = next(protocol.plan())
+        for name in ("terminal restoration", "outside sentinel", "survivors", "grant proof"):
+            audit = {"failure": "confirmation and receipt, " + name + ", removed roots",
+                     "checks": {"confirmation and receipt": False, name: False,
+                                "removed roots": None, "cleanup": True},
+                     "launcher_exit": 101, "child_exit": 9}
+            out = "private text\nPERF6A_FAILED " + json.dumps(audit) + "\nprivate error"
+            with patch.object(run, "supervise", return_value=(out, 101, None)):
+                row = run.leg(None, slot)
+            self.assertEqual(row["child_exit"], 9)
+            self.assertEqual(row["launcher_exit"], 101)
+            self.assertEqual(row["checks"], audit["checks"])
+            self.assertNotIn("private", json.dumps(row))
+            result = summary.render([[self.rows[0], row, {"stopped": slot["pair"]}]])
+            self.assertIn(audit["failure"], result)
+            self.assertNotIn("entries/s", result)
+            with self.assertRaises(ValueError):
+                run.failure_record(out.replace(name, "private text"), 101, None)
+
+    def test_interrupt_waits_for_owner_and_never_accepts_the_leg(self):
+        handlers = {}
+
+        def install(sig, handler):
+            previous = handlers.get(sig)
+            handlers[sig] = handler
+            return previous
+
+        def communicate(timeout):
+            if not owner.send_signal.called:
+                handlers[signal.SIGINT](signal.SIGINT, None)
+                raise subprocess.TimeoutExpired("test", timeout)
+            return 'PERF6A {}\n1 passed', None
+
+        with patch.object(run.signal, "signal", install), patch.object(run.subprocess, "Popen") as popen:
+            owner = popen.return_value.__enter__.return_value
+            owner.communicate.side_effect = communicate
+            owner.returncode = 0
+            row = run.leg(None, next(protocol.plan()))
+        owner.send_signal.assert_called_once_with(signal.SIGINT)
+        self.assertEqual(owner.communicate.call_count, 2)
+        self.assertEqual(row["failure"], "interrupted")
+        self.assertEqual(row["signal"], signal.SIGINT)
+        self.assertFalse(any(handlers.values()))
 
     def test_profile_and_completeness(self):
         for key, bad in (("listings", 1), ("files", 0), ("unlinkat_ns", 10000),

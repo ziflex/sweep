@@ -42,9 +42,17 @@ def profile_plan():
     return [(s, i) for i in range(1, 4) for s in SHAPES]
 
 
+class CheckFailed(ValueError):
+    """A fixed protocol check name suitable for the stopped record."""
+
+
 def require(condition, what):
     if not condition:
-        raise ValueError(what)
+        raise CheckFailed(what)
+
+
+def reason(exc):
+    return str(exc) if isinstance(exc, CheckFailed) else type(exc).__name__
 
 
 def integer(value, minimum=1):

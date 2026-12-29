@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from protocol import MEASURED, REFERENCE, profile_plan, require, verify_profile
+from protocol import CheckFailed, MEASURED, REFERENCE, profile_plan, reason, require, verify_profile
 
 
 def diagnostics(sha, save, *, mount_timer=False):
@@ -42,7 +42,7 @@ def diagnostics(sha, save, *, mount_timer=False):
         if (result.returncode or "confined fixture completed" not in result.stdout
                 or "1 passed" not in result.stdout or "skipping:" in result.stdout):
             print(result.stdout[-2000:], file=sys.stderr)
-            raise ValueError("native diagnostics failed")
+            raise CheckFailed("native diagnostics failed")
         for (shape, trial), row in zip(profile_plan(), rows, strict=True):
             verify_profile(platform.system(), row, shape, trial, mount_timer=mount_timer)
         if mount_timer:
@@ -82,7 +82,7 @@ def mount_diagnostics():
             diagnostics(MEASURED, save, mount_timer=True)
             save({"complete": datetime.now(timezone.utc).isoformat()})
         except BaseException as exc:
-            save({"stopped": "mount timer", "reason": type(exc).__name__})
+            save({"stopped": "mount timer", "reason": reason(exc)})
             raise
 
 

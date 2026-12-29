@@ -147,9 +147,12 @@ fn prove(wd: &Path) -> Option<u32> {
 }
 
 pub fn run(job: Job) {
+    eprintln!("STAGE grant");
     let wd = std::env::current_dir().unwrap();
     let abi = prove(&wd);
+    eprintln!("STAGE fixture");
     job.shape.build(&wd);
+    eprintln!("STAGE sweep");
     let mut sweep = Command::new(binary());
     sweep
         .args(["explore", "--workers", "2", "root"])
@@ -168,6 +171,7 @@ pub fn run(job: Job) {
         let mut go = [0];
         std::io::stdin().read_exact(&mut go).unwrap();
         assert_eq!(go, [1]);
+        eprintln!("STAGE rm");
         assert!(fs::symlink_metadata(job.shape.first()).unwrap().is_file());
         let mut reference = Command::new(RM);
         reference
@@ -230,10 +234,14 @@ fn measure(mut command: Command, sample: bool) -> Value {
     let wall = start.elapsed();
     drop(stop);
     let fds = sampler.map(|thread| thread.join().unwrap());
-    assert!(
-        ExitStatus::from_raw(status).success(),
-        "child exit {status}"
-    );
+    let exit = ExitStatus::from_raw(status);
+
+    if !exit.success() {
+        let code = exit.code().unwrap_or_else(|| -exit.signal().unwrap());
+        eprintln!("EXIT {code}");
+        panic!("child exit {status}");
+    }
+
     // SAFETY: wait4 returned the requested PID and initialized the record.
     let usage = unsafe { usage.assume_init() };
 

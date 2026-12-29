@@ -82,7 +82,12 @@ impl<'a> Screen<'a> {
 
     pub fn quit(&mut self) {
         self.pty.send(b"q");
-        self.pty.wait_for(super::LEAVE_ALT);
+        let end = Instant::now() + WAIT;
+
+        while !super::contains(&self.pty.seen, super::LEAVE_ALT) {
+            assert!(Instant::now() < end, "timeout at quit");
+            self.receive(Duration::from_millis(100));
+        }
     }
 
     fn redraw(&mut self, pattern: &str) {
@@ -91,6 +96,7 @@ impl<'a> Screen<'a> {
     }
 
     pub fn confirm(&mut self, first: &Path, entries: usize) -> Value {
+        self.group.checkpoint();
         assert!(fs::symlink_metadata(first).unwrap().is_file());
         let mut first_absent = None;
         let mut polls = 0;
@@ -167,6 +173,7 @@ impl<'a> Screen<'a> {
     }
 
     fn receive(&mut self, interval: Duration) {
+        self.group.checkpoint();
         match self.pty.rx.recv_timeout(interval) {
             Ok(bytes) => {
                 self.pty.seen.extend(bytes);

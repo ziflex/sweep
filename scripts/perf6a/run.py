@@ -8,12 +8,13 @@ import os
 from pathlib import Path
 import platform
 import re
+import signal
 import subprocess
 import sys
 import tempfile
 
 from profile_native import diagnostics
-from protocol import REFERENCE, SHAPES, plan, require, verify_header, verify_leg
+from protocol import REFERENCE, SHAPES, plan, reason, require, verify_header, verify_leg
 
 ROOT = Path(__file__).resolve().parents[2]
 SWEEP = ROOT / "target/release/sweep"
@@ -87,24 +88,77 @@ def header(sha, binary, smoke):
     }
 
 
+def supervise(binary, env):
+    # subprocess.run kills its immediate child on KeyboardInterrupt. Give
+    # the lab owner time to retire its separate group and finish the audit.
+    interrupted = None
+
+    def interrupt(signum, _frame):
+        nonlocal interrupted
+        interrupted = signum
+
+    previous = {s: signal.signal(s, interrupt)
+                for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    try:
+        args = [binary, "--ignored", "--exact", "run_leg", "--nocapture", "--test-threads=1"]
+        with subprocess.Popen(args, env=env, text=True, errors="replace",
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as owner:
+            forwarded = False
+            while True:
+                if interrupted and not forwarded:
+                    owner.send_signal(interrupted)
+                    forwarded = True
+                try:
+                    out, _ = owner.communicate(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    return out, owner.returncode, interrupted
+
+
+# Never copy assertion text, paths or terminal contents to stopped records.
+CHECKS = {
+    "freshness", "lab setup", "session setup", "grant proof", "fixture creation",
+    "scan", "selection and review", "manifest before", "sentinel before", "reference release",
+    "confirmation and receipt", "quit", "launcher wait", "launcher log", "launcher",
+    "launcher setup", "explorer", "reference", "child record", "terminal restoration",
+    "survivors", "removed roots", "outside sentinel", "lab listing", "cleanup", "uninterrupted",
+}
+
+
+def failure_record(out, status, interrupted):
+    row = {"failure": "missing supervisor result", "status": status}
+    reports = re.findall(r"PERF6A_FAILED (\{.*\})", out)
+    if len(reports) == 1:
+        audit = json.loads(reports[0])
+        checks = audit["checks"]
+        require(checks.keys() <= CHECKS and all(v is None or type(v) is bool
+                                               for v in checks.values()), "bad control record")
+        failed = audit["failure"].split(", ")
+        require(failed and set(failed) == {k for k, v in checks.items() if v is not True},
+                "bad failure list")
+        row.update(checks=checks, failure=", ".join(failed))
+        for name in ("launcher_exit", "child_exit"):
+            value = audit[name]
+            require(value is None or type(value) is int and -128 <= value <= 255, "invalid exit")
+            row[name] = value
+    if interrupted:
+        row["signal"] = int(interrupted)
+        row["failure"] = "interrupted, " + row["failure"] if reports else "interrupted"
+    return row
+
+
 def leg(binary, expected):
     name = expected["leg"] + ("-fds" if expected["kind"] == "fds" else "")
     stamp = {"started": now(), "load": list(os.getloadavg())}
-    result = subprocess.run(
-        [binary, "--ignored", "--exact", "run_leg", "--nocapture", "--test-threads=1"],
-        env={**os.environ, "PERF6A_SHAPE": expected["shape"], "PERF6A_LEG": name},
-        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-    )
-    matches = re.findall(r"PERF6A (\{.*\})", result.stdout)
-    if result.returncode or len(matches) != 1 or "1 passed" not in result.stdout:
-        print(result.stdout[-1600:], file=sys.stderr)
-        # No PTY text, fixture paths or native error strings in the evidence.
-        known = ("wrong root", "unexpected receipt", "no ENOENT", "timeout at scan",
-                 "timeout at settled selection", "timeout at review", "timeout at arm",
-                 "timeout at cancelled", "timeout at redraw", "report/refresh timed out",
-                 "child did not finish", "launcher exited early", "confined child failed")
-        reason = next((msg for msg in known if msg in result.stdout), "harness or control failure")
-        return {**expected, **stamp, "failure": reason, "status": result.returncode}
+    env = {**os.environ, "PERF6A_SHAPE": expected["shape"], "PERF6A_LEG": name}
+    out, status, interrupted = supervise(binary, env)
+    matches = re.findall(r"PERF6A (\{.*\})", out)
+    if interrupted or status or "PERF6A_FAILED" in out or len(matches) != 1 or "1 passed" not in out:
+        return {**expected, **stamp, **failure_record(out, status, interrupted)}
     return {**expected, **stamp, **json.loads(matches[0])}
 
 
@@ -158,7 +212,7 @@ def main():
                     and digest(Path(meta["tool"])) == meta["rm_sha256"], "build changed")
             save({"complete": now()})
         except BaseException as exc:
-            save({"stopped": stage, "reason": type(exc).__name__})
+            save({"stopped": stage, "reason": reason(exc)})
             raise
 
 
