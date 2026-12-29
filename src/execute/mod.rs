@@ -4,7 +4,7 @@
 
 use crate::platform::{ErrClass, Kind, SysOp};
 use crate::scanner::CancelToken;
-use crate::storage::{AllocId, Node, NodeId, ScanIdentity, ScanResult, State, locate};
+use crate::storage::{AllocId, DarwinTemp, Node, NodeId, ScanIdentity, ScanResult, State, locate};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -22,6 +22,8 @@ mod protection;
 mod tests;
 mod traversal;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64", not(test)))]
+pub(crate) use crate::platform::darwin::removal::darwin_temp;
 pub(crate) use outcome::{
     Attempt, Counts, Observation, Outcome, Report, Status, permission_denied,
 };
@@ -43,6 +45,7 @@ pub(crate) enum Error {
     Overlap,
     Unexpected,
     Protected,
+    UnverifiedTemp,
     #[cfg(any(target_os = "linux", test))]
     ProtectedAlias,
     #[cfg(any(target_os = "linux", test))]
@@ -124,6 +127,8 @@ pub(crate) struct Request {
     // The session's native policy at preparation. Live dispatch must use
     // the same one: `confirmed` refuses a backend bound to another.
     protection: Protection,
+    // Only requests that depend on the exception retain this observation.
+    pub(crate) darwin_temp: Option<Arc<DarwinTemp>>,
     roots: Vec<NodeId>,
     order: Vec<NodeId>,
     // Enter each directory immediately before its first postorder operation.
@@ -298,6 +303,9 @@ impl Request {
         }
 
         let (roots, covered) = effective_roots(&scan, &selected, cancel)?;
+        let review = protection::Review::new(protection, &scan, cancel)?;
+        let mut needs_temp = false;
+
         let mut dirs = HashSet::new();
         let mut names = HashMap::new();
         let mut order = Vec::new();
@@ -315,10 +323,14 @@ impl Request {
             check(cancel)?;
             let root = scan.node(id);
             let path = root.path();
-            let mut veto = None;
-            if !path.is_absolute() || path.file_name().is_none() || protection.protected(&path) {
-                veto = Some(Error::Protected);
-            } else {
+            let decision = review
+                .check_node(id)
+                .and_then(|()| protection.check_path(&path, review.temp));
+            let under_temp = decision == Ok(true);
+            needs_temp |= under_temp;
+            let mut veto = decision.err();
+
+            if veto.is_none() {
                 // Without a namespace key a second spelling of this entry
                 // cannot be recognized. That is ambiguous overlap: no split.
                 let parent = parent_id(&scan, root).map_err(|error| InspectionFailure {
@@ -348,7 +360,10 @@ impl Request {
             let mut findings = Vec::new();
             let mut read_only = false;
 
-            if !vetoed && let Some(failure) = unverified_ancestor(&scan, root, cancel)? {
+            if !vetoed
+                && let Some(failure) =
+                    unverified_ancestor(&scan, root, &review, under_temp, cancel)?
+            {
                 findings.push(Finding {
                     node: id,
                     source: failure.source,
@@ -380,7 +395,9 @@ impl Request {
                     return Err(Error::Internal.into());
                 }
                 if (!vetoed || n == id)
-                    && let Some(error) = veto.take().or_else(|| validate(node).err())
+                    && let Some(error) = veto
+                        .take()
+                        .or_else(|| review.check_node(n).and_then(|()| validate(node)).err())
                 {
                     findings.push(Finding {
                         node: n,
@@ -437,10 +454,22 @@ impl Request {
             return Err(Error::Stale.into());
         }
 
+        // A blocked group can lose its evidence on refresh. Partition
+        // first so independent marks can still be reviewed. Every request
+        // that reaches confirmation must also bind its retained folders.
+        if protection == Protection::Darwin {
+            for &id in &selected.split_roots {
+                check(cancel)?;
+                review.check_node(id)?;
+                needs_temp |= protection.check_path(&scan.node(id).path(), review.temp)?;
+            }
+        }
+
         // Only now: a retained ancestor is not an overlapping selection.
         add_split_directories(&scan, &selected.split_roots, &mut dirs, cancel)?;
 
         Ok(Preparation::Ready(Self {
+            darwin_temp: scan.darwin_temp.as_ref().filter(|_| needs_temp).cloned(),
             scan,
             selected,
             protection,
@@ -576,12 +605,23 @@ fn check_isolation(
 fn unverified_ancestor<'a>(
     scan: &'a ScanResult,
     mut node: Node<'a>,
+    review: &protection::Review<'_>,
+    under_temp: bool,
     cancel: &CancelToken,
 ) -> Result<Option<InspectionFailure>, Error> {
     while let Some(parent) = node.parent() {
         check(cancel)?;
         node = scan.node(parent);
-        if let Err(error) = reviewed_directory(node) {
+
+        let verified = if under_temp && node.is_fs_boundary() {
+            Err(Error::Boundary)
+        } else {
+            review
+                .check_node(parent)
+                .and_then(|()| reviewed_directory(node))
+        };
+
+        if let Err(error) = verified {
             return Ok(Some(InspectionFailure {
                 source: CheckSource::Enclosing(Some(parent)),
                 error,

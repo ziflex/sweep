@@ -59,6 +59,11 @@ pub(in crate::tui) fn preview_lines(p: &Preview, width: u16) -> Vec<String> {
         format_bytes(p.stats.allocated)
     ));
     lines.extend(wrap("Space released is unknown."));
+
+    if p.includes_temp {
+        lines.extend(wrap("Temporary files may still be in use."));
+    }
+
     lines.push("Selected roots · includes hidden items".into());
     for root in &p.roots {
         lines.extend(wrap(root));

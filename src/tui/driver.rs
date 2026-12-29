@@ -21,7 +21,7 @@ use crate::classify::RegistryContext;
 use crate::platform::{ErrClass, FsError, ImportantCapacity, Kind, Provider, Volume};
 use crate::report::RootLabel;
 use crate::scanner::{CancelToken, Engine, Exclude, Progress, ScanError, ScanOptions};
-use crate::storage::{ScanResult, State};
+use crate::storage::{DarwinTemp, ScanResult, State};
 use crate::targets;
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, never, select, select_biased};
 use std::os::unix::ffi::OsStrExt;
@@ -35,6 +35,10 @@ pub type ReadFile = Arc<targets::ReadConfig<'static>>;
 pub type Probe = Arc<targets::DiscoveryProbe>;
 /// `statfs` of the volume holding a path.
 pub type VolumeOf = Arc<dyn Fn(&Path) -> Result<Volume, FsError> + Send + Sync>;
+
+/// Installed privately with the Darwin session. A public driver or custom
+/// provider has no account reader.
+pub(super) type ReadTemp = Arc<dyn Fn(&CancelToken) -> Option<DarwinTemp> + Send + Sync>;
 
 /// What to scan.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,7 +158,7 @@ pub struct ProgressEvent {
 /// tries to report, without anybody waiting for it.
 #[derive(Debug)]
 pub struct Driver {
-    cmds: Option<Sender<Start>>,
+    cmds: Option<Sender<(Start, Option<ReadTemp>)>>,
     events: Receiver<DriverEvent>,
     progress: Receiver<ProgressEvent>,
     exited: Receiver<()>,
@@ -162,7 +166,7 @@ pub struct Driver {
 
 impl Driver {
     pub fn spawn<P: Provider>(engine: Arc<Engine<P>>, env: DriverEnv) -> std::io::Result<Driver> {
-        let (cmds, cmd_rx) = bounded::<Start>(8);
+        let (cmds, cmd_rx) = bounded::<(Start, Option<ReadTemp>)>(8);
         let (etx, events) = bounded::<DriverEvent>(16);
         let (ptx, progress) = bounded::<ProgressEvent>(1);
         let (alive, exited) = bounded::<()>(0);
@@ -177,7 +181,7 @@ impl Driver {
                     stale,
                 };
                 let mut estimates = Estimates::default();
-                while let Ok(s) = cmd_rx.recv() {
+                while let Ok((s, read_temp)) = cmd_rx.recv() {
                     if s.abort.is_cancelled() {
                         continue; // superseded before it began
                     }
@@ -185,7 +189,7 @@ impl Driver {
                     // scanner down silently: it becomes that generation's
                     // failure and the driver serves the next one.
                     let ran = catch_unwind(AssertUnwindSafe(|| {
-                        generation(&engine, &env, &s, &out, &mut estimates)
+                        generation(&engine, &env, &s, &out, &mut estimates, read_temp)
                     }))
                     .unwrap_or_else(|p| {
                         out.send(DriverEvent::Failed {
@@ -213,7 +217,13 @@ impl Driver {
     /// Queues a generation. Never blocks; `false` if the queue is full or
     /// the driver has stopped or been closed.
     pub fn start(&self, s: Start) -> bool {
-        self.cmds.as_ref().is_some_and(|c| c.try_send(s).is_ok())
+        self.start_with(s, None)
+    }
+
+    pub(super) fn start_with(&self, s: Start, read_temp: Option<ReadTemp>) -> bool {
+        self.cmds
+            .as_ref()
+            .is_some_and(|c| c.try_send((s, read_temp)).is_ok())
     }
 
     /// Disconnects once the driver thread has ended.
@@ -283,6 +293,7 @@ fn generation<P: Provider>(
     s: &Start,
     out: &Out,
     estimates: &mut Estimates,
+    read_temp: Option<ReadTemp>,
 ) -> bool {
     let g = s.generation;
     let failed = |message: String, interrupted: bool| DriverEvent::Failed {
@@ -348,6 +359,22 @@ fn generation<P: Provider>(
     let mut opts = ScanOptions::new(roots);
     opts.exclude = s.request.exclude.clone();
     opts.cross_devices = s.request.cross_devices;
+
+    // Keep the route before the provider resolves enclosing links. One
+    // working directory supplies both the scan and subsequent review.
+    let relative = if read_temp.is_some() && opts.roots.iter().any(|p| p.is_relative()) {
+        let Ok(Ok(base)) = engine.run_blocking(&s.cancel, std::env::current_dir) else {
+            return out.send(failed(
+                "Cannot resolve relative scan roots".into(),
+                s.cancel.is_cancelled(),
+            ));
+        };
+        let absolute = opts.roots.iter().map(|p| base.join(p)).collect();
+        Some((base, std::mem::replace(&mut opts.roots, absolute)))
+    } else {
+        None
+    };
+
     let handle = engine.spawn_scan(opts);
     let waiter = s.cancel.waiter().clone();
     let idle = never::<()>();
@@ -366,10 +393,36 @@ fn generation<P: Provider>(
             }
         }
     }
-    let result = match handle.join() {
-        Ok(r) => Arc::new(r),
+
+    let mut result = match handle.join() {
+        Ok(r) => r,
         Err(e) => return out.send(failed(e.to_string(), false)),
     };
+
+    if let Some((base, requested)) = relative {
+        result = result.with_request_spellings(base, requested);
+    }
+
+    // One bounded observation before publication. A failed or abandoned
+    // lookup leaves this scan protected. Never borrow from another scan.
+    if let Some(read) = read_temp
+        && !result.info().interrupted
+        && result.trees().iter().any(|&id| {
+            let path = result.node(id).path();
+            let folders = crate::platform::user_temp::folders(&path);
+            path.starts_with(folders) || folders.starts_with(&path)
+        })
+    {
+        let cancel = s.cancel.clone();
+        result.darwin_temp = engine
+            .run_blocking(&s.cancel, move || read(&cancel))
+            .ok()
+            .flatten()
+            .filter(|_| !s.cancel.is_cancelled())
+            .map(Arc::new);
+    }
+
+    let result = Arc::new(result);
     // Disk lookups follow paths. A final link or a changed root may lead
     // elsewhere. An interrupted directory may still be an automount.
     let paths: Vec<PathBuf> = result

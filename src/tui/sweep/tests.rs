@@ -1217,6 +1217,7 @@ fn nested_classification_is_advisory_and_paths_are_escaped() {
             total: 123456789,
             roots: original.roots.clone(),
             warnings: vec![String::new(); n],
+            includes_temp: original.includes_temp,
             classified: true,
             contents: None,
         }));

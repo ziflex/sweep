@@ -1747,6 +1747,15 @@ impl App {
                 self.last_cancel = Some(self.clock);
                 self.message = Some("Cancelling: the partial result follows".into());
             }
+            Phase::Scanning(scanner::Phase::Complete)
+                if self.platform == crate::platform::Platform::Darwin =>
+            {
+                // Finalization has finished. Only the optional directory
+                // observation may still be waiting on the blocking pool.
+                self.effects.push(Effect::Cancel);
+                self.phase = Phase::Cancelling;
+                self.message = Some("Skipping optional checks and opening the scan".into());
+            }
             Phase::Scanning(scanner::Phase::Finalizing)
             | Phase::Scanning(scanner::Phase::Complete) => {
                 self.message = Some(

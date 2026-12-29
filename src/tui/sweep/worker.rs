@@ -227,6 +227,7 @@ fn serve(job: Job) {
 
 pub(in crate::tui) struct Controller {
     pub slot: Option<Arc<TuiSlot>>,
+    pub read_temp: Option<crate::tui::driver::ReadTemp>,
     // The session's policy and backend constructor, bound at setup.
     native: Option<engine::Native>,
     jobs: Option<Sender<Job>>,
@@ -249,6 +250,7 @@ impl Default for Controller {
     fn default() -> Self {
         Self {
             slot: None,
+            read_temp: None,
             native: None,
             jobs: None,
             cancel: None,
@@ -331,6 +333,7 @@ impl Runtime {
     pub(in crate::tui) fn enable_native<P: crate::platform::Provider>(&mut self) {
         use std::any::TypeId;
         if TypeId::of::<P>() == TypeId::of::<crate::platform::darwin::Darwin>() {
+            self.manual.read_temp = Some(Arc::new(engine::darwin_temp));
             self.install_native(engine::Native::darwin());
         }
     }
@@ -373,6 +376,14 @@ impl Runtime {
     #[cfg(test)]
     pub(crate) fn fixture_sweep(&mut self, native: engine::Native) {
         self.install_native(native);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_temp(
+        &mut self,
+        read: impl Fn(&CancelToken) -> Option<crate::storage::DarwinTemp> + Send + Sync + 'static,
+    ) {
+        self.manual.read_temp = Some(Arc::new(read));
     }
 
     pub(in crate::tui) fn apply_sweep(&mut self) {

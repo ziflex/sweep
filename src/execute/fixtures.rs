@@ -1144,7 +1144,14 @@ fn explorer(home: &Path, reader: Reader) -> crate::tui::Harness {
 }
 
 fn explorer_for(scope: &Path, home: &Path, reader: Reader) -> crate::tui::Harness {
-    use crate::tui::{Config, DriverEnv, Harness, ScanRequest, Scope, state::Measure};
+    let rt = explorer_runtime(scope, home, reader);
+    let mut t = crate::tui::Harness::with_runtime(rt, 120, 24);
+    assert!(t.settle());
+    t
+}
+
+fn explorer_runtime(scope: &Path, home: &Path, reader: Reader) -> crate::tui::Runtime {
+    use crate::tui::{Config, DriverEnv, Runtime, ScanRequest, Scope, state::Measure};
     let cfg = Config {
         request: ScanRequest {
             scope: Scope::Paths(vec![scope.to_owned()]),
@@ -1170,16 +1177,21 @@ fn explorer_for(scope: &Path, home: &Path, reader: Reader) -> crate::tui::Harnes
         volume_of: Arc::new(crate::platform::darwin::volume_of),
         important_capacity: None,
     };
-    let mut t = Harness::new(Engine::new(Darwin::new(reader), 2), cfg, env, 120, 24);
+    let mut rt = Runtime::new(
+        Engine::new(Darwin::new(reader), 2),
+        cfg,
+        env,
+        std::time::Instant::now(),
+    )
+    .unwrap();
     let account = home.to_owned();
     // Only the account lookup is synthetic. The same interactive grant,
     // scan driver, operation checks and native adapter run in the child.
-    t.rt.fixture_sweep(crate::execute::Native::fixture(
+    rt.fixture_sweep(crate::execute::Native::fixture(
         Protection::Darwin,
         move || Ok(Box::new(Native::fixture(account.clone())?)),
     ));
-    assert!(t.settle());
-    t
+    rt
 }
 
 fn mark(t: &mut crate::tui::Harness, path: &Path) {
@@ -1200,6 +1212,8 @@ const UI_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
 
 #[path = "../../tests/support/continuation.rs"]
 mod continuation;
+#[path = "../../tests/support/darwin_temp.rs"]
+mod temporary;
 
 #[test]
 fn permission_denial_boundaries() {
@@ -1210,11 +1224,29 @@ fn permission_denial_boundaries() {
     });
 }
 
-#[test]
-fn changed_folder_below_epoch_ancestor_fits_three_descriptors() {
+fn with_three_descriptors(home: &Path, invoke: impl FnOnce() -> Report) -> Report {
     use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
     use std::os::fd::AsRawFd;
 
+    // Only this single-case sandbox child gets the lower soft limit.
+    // Prove the fourth open fails before handing back three slots.
+    let slots = [(); 3].map(|_| fs::File::open(home).unwrap());
+    let limit = getrlimit(Resource::Nofile);
+    let current = Some(u64::try_from(slots[2].as_raw_fd()).unwrap() + 1);
+    setrlimit(Resource::Nofile, Rlimit { current, ..limit }).unwrap();
+    assert_eq!(
+        fs::File::open(home).unwrap_err().raw_os_error(),
+        Some(libc::EMFILE)
+    );
+    drop(slots);
+
+    let report = invoke();
+    setrlimit(Resource::Nofile, limit).unwrap();
+    report
+}
+
+#[test]
+fn changed_folder_below_epoch_ancestor_fits_three_descriptors() {
     supervise(
         "execute::fixtures::changed_folder_below_epoch_ancestor_fits_three_descriptors",
         |home| {
@@ -1229,20 +1261,8 @@ fn changed_folder_below_epoch_ancestor_fits_three_descriptors() {
             let req = request(&s, &[&changed, &later]).unwrap();
             continuation::touch_folder(&changed);
 
-            // Only this single-case sandbox child gets the lower soft limit.
-            // Prove the fourth open fails before handing back three slots.
-            let slots = [(); 3].map(|_| fs::File::open(home).unwrap());
-            let limit = getrlimit(Resource::Nofile);
-            let current = Some(u64::try_from(slots[2].as_raw_fd()).unwrap() + 1);
-            setrlimit(Resource::Nofile, Rlimit { current, ..limit }).unwrap();
-            assert_eq!(
-                fs::File::open(home).unwrap_err().raw_os_error(),
-                Some(libc::EMFILE)
-            );
-            drop(slots);
-
-            let report = dispatch(home, req, &CancelToken::new(), |_| {});
-            setrlimit(Resource::Nofile, limit).unwrap();
+            let report =
+                with_three_descriptors(home, || dispatch(home, req, &CancelToken::new(), |_| {}));
             assert_eq!(report.stopped, None);
             assert_eq!(report.outcome(0).status(), Status::Skipped);
             assert_eq!(report.outcome(1).status(), Status::Removed);

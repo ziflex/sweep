@@ -30,6 +30,62 @@ fn record_is_compact() {
 }
 
 #[test]
+fn attached_roots_preserve_disagreement_across_arena_and_recorded_parents() {
+    let outside = AllocId {
+        dev: 1,
+        ino: 99,
+        btime: 7,
+    };
+    let parent = AllocId { ino: 1, ..outside };
+
+    for drift in [None, Some(0), Some(1)] {
+        let mut b = ScanBuilder::new();
+        let dir = meta(Kind::Dir, 1, 0);
+        let file = meta(Kind::File, 2, 2);
+        let tree = b.add_tree(b"/r", &dir, State::Scanned).unwrap();
+        b.root_parents.insert(tree, [outside].into());
+        let item = b
+            .add_children(tree, [child(b"f", &file, State::Scanned)])
+            .unwrap();
+        let resolved = crate::platform::Resolved {
+            path: "/r/f".into(),
+            meta: file,
+            parent: Some(dir.id()),
+            name: Some(b"f".to_vec()),
+        };
+        let mut chain = [parent, outside];
+
+        if let Some(i) = drift {
+            chain[i].btime += 1;
+        }
+
+        assert_eq!(
+            b.attached_conflict(item, &resolved, chain.into_iter()),
+            drift.map(|i| RootConflict::At(i + 1))
+        );
+        assert_eq!(
+            b.attached_conflict(item, &resolved, [parent, outside].into_iter()),
+            None
+        );
+        assert_eq!(
+            b.attached_conflict(item, &resolved, [parent].into_iter()),
+            Some(RootConflict::Incomplete)
+        );
+        let mut changed = resolved;
+        changed.meta.btime += 1;
+        assert_eq!(
+            b.attached_conflict(item, &changed, [parent, outside].into_iter()),
+            Some(RootConflict::At(0))
+        );
+        b.root_parents.remove(&tree);
+        assert_eq!(
+            b.attached_conflict(item, &changed, [parent, outside].into_iter()),
+            Some(RootConflict::Incomplete)
+        );
+    }
+}
+
+#[test]
 fn attribution_skips_and_paths() {
     let mut b = ScanBuilder::new();
     let root = b
