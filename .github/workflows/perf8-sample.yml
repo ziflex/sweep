@@ -18,9 +18,33 @@ jobs:
           sw_vers
           rustc --version
           cargo build --release --locked
-          cc -Wall -Wextra -o peak docs/research/perf8/peak.c
+          cc -Wall -Wextra -o target/perf8-peak docs/research/perf8/peak.c
           python3 -m venv "$RUNNER_TEMP/perf8"
           "$RUNNER_TEMP/perf8/bin/python" -m pip install pyte==0.8.2
-      - name: Collect memory samples
+      - name: Build separate diagnostic
         run: |
-          "$RUNNER_TEMP/perf8/bin/python" docs/research/perf8/measure.py medium large small wide deep long
+          set -eu
+          d=docs/research/perf8
+          out=target/diag
+          mkdir -p "$out"
+          curl -fsSL https://static.crates.io/crates/stats_alloc/stats_alloc-0.1.10.crate -o "$out/stats.crate"
+          echo "5c0e04424e733e69714ca1bbb9204c1a57f09f5493439520f9f68c132ad25eec  $out/stats.crate" | shasum -a 256 -c -
+          tar xf "$out/stats.crate" -C "$out"
+          rustc --crate-type=rlib --crate-name=stats_alloc -O -C embed-bitcode=yes "$out/stats_alloc-0.1.10/src/lib.rs" -o "$out/libstats_alloc.rlib"
+          awk '{ print } /^fn main\(\) -> ExitCode \{/ { print "    meter();" }' src/main.rs > "$out/perf8diag.rs"
+          cat "$d/stats.rs" >> "$out/perf8diag.rs"
+          paths=()
+          for dir in target/release/build/*/*/out target/release/deps; do
+            if [ -d "$dir" ]; then paths+=(-L "dependency=$dir"); fi
+          done
+          CARGO_PKG_VERSION=0.2.0 SWEEP_BUILD_COMMIT=diagnostic SWEEP_BUILD_DATE=unknown \
+            SWEEP_BUILD_RUSTC=1.100.1 rustc --edition 2024 -O -C codegen-units=1 -C lto=thin \
+            --extern stats_alloc="$out/libstats_alloc.rlib" --extern sweep=target/release/libsweep.rlib \
+            "${paths[@]}" "$out/perf8diag.rs" -o "$out/perf8diag"
+      - name: Live heap over twenty installations
+        run: |
+          "$RUNNER_TEMP/perf8/bin/python" docs/research/perf8/measure.py --binary target/diag/perf8diag --diagnostic --cycles 20 --trials 1 long large wide
+      - name: Stock release over twenty installations
+        if: success() || failure()
+        run: |
+          "$RUNNER_TEMP/perf8/bin/python" docs/research/perf8/measure.py --cycles 20 --trials 1 large long
