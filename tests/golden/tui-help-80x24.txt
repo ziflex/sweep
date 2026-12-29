@@ -18,7 +18,7 @@
 │ m                  measure: allocated → logical → unique                     │
 │ s / S              sort key (size, name, modified, entries, type) / reverse  │
 │ /                  filter the current list by name (live)                    │
-│ f / c              filter form (min size, type, dotfiles, incomplete,        │
+│ f / c              Explorer filters (size, type, dotfiles, incomplete,       │
 └──────────────────────────────────────────────────────────────────────────────┘
  ● 1 selected · 420.0 MB allocated
  ↑↓ scroll · PgUp/PgDn page · Home/End first/last · Esc close

@@ -19,6 +19,7 @@
 pub mod app;
 mod diagnostics;
 pub mod driver;
+mod filter;
 mod inline_broom;
 pub mod input;
 pub mod listing;
@@ -823,7 +824,7 @@ mod tests {
             measure: state::Measure::Allocated,
             min_size: 0,
             home: "/home/u".into(),
-            now: std::time::SystemTime::UNIX_EPOCH,
+            age: Default::default(),
             theme: crate::tui::Theme::Mono,
             platform: crate::platform::Platform::Darwin,
         };

@@ -21,6 +21,7 @@ mod theme;
 pub use theme::Theme;
 
 use super::app::{App, Confirm, InputKind, Mode, Phase, View};
+use super::filter::Form;
 use super::text;
 use footer::{Hint, hint, scroll};
 use ratatui::Frame;
@@ -32,8 +33,14 @@ use ratatui::widgets::{Block, Paragraph};
 pub const MIN_WIDTH: u16 = 40;
 pub const MIN_HEIGHT: u16 = 10;
 
-/// Width from which details are a side panel.
+/// Width of the Details side panel.
 pub const PANEL_WIDTH: u16 = 46;
+
+struct ListLayout {
+    age_row: Option<Rect>,
+    main: Rect,
+    panel: Option<Rect>,
+}
 
 pub(super) fn body_rect(area: Rect) -> Rect {
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
@@ -41,6 +48,41 @@ pub(super) fn body_rect(area: Rect) -> Rect {
     }
     let content = footer::layout(area).content;
     Rect::new(content.x, content.y + 2, content.width, content.height - 2)
+}
+
+/// The age summary spans both the list and Details. Reserve it before
+/// splitting the body so drawing and paging use the same height.
+fn list_layout(app: &App, view: View, mut main: Rect) -> ListLayout {
+    let show_age = match view {
+        View::Explorer => app.filter.age.active(),
+        View::Search => app.search.age.active(),
+        _ => false,
+    };
+
+    let age_row = if show_age && main.height > 0 {
+        let row = Rect { height: 1, ..main };
+        main.y += 1;
+        main.height -= 1;
+        Some(row)
+    } else {
+        None
+    };
+
+    let show_panel = view == app.view && app.details && app.details_as_panel();
+
+    let panel = if show_panel && app.inspected().is_some() {
+        let width = PANEL_WIDTH.min(main.width / 2);
+        main.width -= width;
+        Some(Rect::new(main.right(), main.y, width, main.height))
+    } else {
+        None
+    };
+
+    ListLayout {
+        age_row,
+        main,
+        panel,
+    }
 }
 
 /// List rows for a view (also its page size).
@@ -52,13 +94,17 @@ pub(super) fn list_rows_for(app: &App, view: View) -> usize {
     if view == View::Review {
         return review::layout_for_app(app).rows.height as usize;
     }
-    let body = body_rect(Rect::new(0, 0, app.size.0, app.size.1)).height as usize;
+
+    let body = body_rect(Rect::new(0, 0, app.size.0, app.size.1));
+    let height = usize::from(list_layout(app, view, body).main.height);
+
     let extra = match view {
         View::Overview => overview::HEADER_LINES + 1,
         View::Selection => lists::SELECTION_HEADER_LINES + 1,
         _ => 1,
     };
-    body.saturating_sub(extra).max(1)
+
+    height.saturating_sub(extra).max(1)
 }
 
 /// Draws the whole screen.
@@ -200,15 +246,16 @@ fn render_browsing(
             });
         }
     } else {
-        let (main, panel) = if app.details && app.details_as_panel() && app.inspected().is_some() {
-            let pw = PANEL_WIDTH.min(w / 2);
-            (
-                Rect::new(body.x, body.y, w - pw, body.height),
-                Some(Rect::new(body.x + w - pw, body.y, pw, body.height)),
-            )
-        } else {
-            (body, None)
-        };
+        let ListLayout {
+            age_row,
+            main,
+            panel,
+        } = list_layout(app, app.view, body);
+
+        if let Some(row) = age_row {
+            age_summary(f, app, t, row);
+        }
+
         match app.view {
             View::Overview => overview::render(f, app, t, context, main),
             View::Explorer => explorer::render(f, app, t, context, main),
@@ -218,6 +265,7 @@ fn render_browsing(
             View::Artifacts => artifacts::render(f, app, t, context, main),
             View::Review => {}
         }
+
         if let (Some(p), Some(id)) = (panel, app.inspected()) {
             let counts = details::render_panel(f, app, t, p, id);
             if app.mode == Mode::Normal {
@@ -242,9 +290,7 @@ fn render_browsing(
                 position = details::render_modal(f, app, t, area, id);
             }
         }
-        Mode::Filter {
-            field, min_text, ..
-        } => filter_form(f, app, t, content, *field, min_text),
+        Mode::Filter(form) => filter_form(f, app, t, content, form),
         Mode::Confirm(c) => confirm(f, t, content, c),
         Mode::Dropped { scroll } => position = dropped(f, app, t, content, *scroll),
         Mode::Normal | Mode::Scope(_) | Mode::Diagnostics | Mode::Input { .. } => {}
@@ -430,23 +476,31 @@ fn rescan_status(app: &App) -> Option<String> {
 
 fn status_line(app: &App, t: Theme, w: usize) -> Line<'static> {
     if app.provisional()
-        && matches!(
+        && (matches!(
             app.mode,
-            Mode::Help { .. } | Mode::Details | Mode::Confirm(_) | Mode::Filter { error: None, .. }
-        )
+            Mode::Help { .. } | Mode::Details | Mode::Confirm(_)
+        ) || matches!(&app.mode, Mode::Filter(form) if form.error.is_none()))
     {
         return Line::styled(
             format!(" {}", refresh_status(app, w.saturating_sub(1))),
             t.warn(),
         );
     }
-    if let Mode::Filter { error, .. } = &app.mode {
-        let msg = error.as_deref().unwrap_or("Filters never change totals.");
+
+    if let Mode::Filter(form) = &app.mode {
+        let error = &form.error;
+        let msg = error.as_deref().unwrap_or(if form.editing_age() {
+            "Use 2h, 3d or 1w · blank clears bound"
+        } else {
+            "Filters never change totals."
+        });
+
         return Line::styled(
             text::fit(&format!(" {msg}"), w).into_owned(),
             if error.is_some() { t.error() } else { t.dim() },
         );
     }
+
     if let Mode::Input {
         error: Some(error), ..
     } = &app.mode
@@ -576,6 +630,11 @@ fn status_line(app: &App, t: Theme, w: usize) -> Line<'static> {
         if !app.query.is_empty() {
             parts.push(format!("name ~ {}", text::display(app.query.as_bytes())));
         }
+
+        if parts.is_empty() && f.age.active() {
+            parts.push("age".to_owned());
+        }
+
         if !parts.is_empty() {
             let hidden = app.explorer.listing.as_ref().map_or(0, |l| l.hidden);
             let hv = app.explorer.listing.as_ref().map_or(0, |l| l.hidden_value);
@@ -741,53 +800,116 @@ fn editor(label: &str, input: &str, width: usize) -> String {
     format!("{label}{}▏", text::fit_left(&value, space))
 }
 
-fn filter_form(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, field: usize, min_text: &str) {
-    let fl = &app.filter;
-    let rows = [
-        editor(
-            &format!("Minimum size ({}): ", app.measure.label()),
-            min_text,
-            usize::from(area.width.min(56)) - 5,
+fn age_summary(f: &mut Frame<'_>, app: &App, t: Theme, row: Rect) {
+    let (age, unknown) = match app.view {
+        View::Explorer => (
+            app.filter.age,
+            app.explorer.listing.as_ref().map(|l| l.unknown_mtime),
         ),
-        format!("Type:              {}", fl.kind.label()),
-        format!(
-            "Hide dotfiles:     {}",
-            if fl.hide_hidden { "yes" } else { "no" }
-        ),
-        format!(
-            "Incomplete only:   {}",
-            if fl.incomplete_only { "yes" } else { "no" }
-        ),
-        format!(
-            "Ecosystem:         {}",
-            fl.ecosystem.map_or("any", |e| e.as_str())
-        ),
-        format!(
-            "Role:              {}",
-            fl.role.map_or("any", |k| k.as_str())
-        ),
-        format!(
-            "Unclassified only: {}",
-            if fl.unclassified { "yes" } else { "no" }
-        ),
-    ];
-    let r = centered(area, 56, 9);
-    let inner = r.width.saturating_sub(4) as usize;
-    let mut lines: Vec<Line<'static>> = rows
+        View::Search => {
+            let list = &app.search.list;
+            let count = list
+                .rows
+                .as_ref()
+                .filter(|_| list.pending.is_none())
+                .map(|r| r.unknown_mtime);
+            (app.search.age, count)
+        }
+        _ => return,
+    };
+
+    let mut summary = String::from(" Age");
+
+    if let Some(bound) = age.older_than() {
+        summary.push_str(&format!(" >{bound}"));
+    }
+
+    if let Some(bound) = age.newer_than() {
+        summary.push_str(&format!(" <{bound}"));
+    }
+
+    let suffix = match unknown {
+        Some(n) if n > 0 => format!(" · {n} unknown"),
+        _ => String::new(),
+    };
+
+    let room = usize::from(row.width).saturating_sub(text::width(&suffix));
+    let mut label = format!("{}{suffix}", text::fit(&summary, room));
+
+    if row.width < 80
+        && text::width(&label) + 8 <= usize::from(row.width)
+        && app.mode == Mode::Normal
+    {
+        label.push_str(" · f age");
+    }
+
+    f.render_widget(Paragraph::new(Span::styled(label, t.bold())), row);
+}
+
+fn filter_form(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, form: &Form) {
+    let mut rows = Vec::new();
+    let width = usize::from(area.width.min(56)) - 4;
+
+    if app.view == View::Explorer {
+        let fl = &app.filter;
+        let toggle = |yes| if yes { "yes" } else { "no" };
+        rows.extend([
+            editor(
+                &format!("Minimum size ({}): ", app.measure.label()),
+                &form.minimum,
+                width,
+            ),
+            format!("Type:              {}", fl.kind.label()),
+            format!("Hide dotfiles:     {}", toggle(fl.hide_hidden)),
+            format!("Incomplete only:   {}", toggle(fl.incomplete_only)),
+            format!(
+                "Ecosystem:         {}",
+                fl.ecosystem.map_or("any", |e| e.as_str())
+            ),
+            format!(
+                "Role:              {}",
+                fl.role.map_or("any", |k| k.as_str())
+            ),
+            format!("Unclassified only: {}", toggle(fl.unclassified)),
+        ]);
+    }
+
+    rows.push(editor("Older than:        ", &form.older, width));
+    rows.push(editor("Newer than:        ", &form.newer, width));
+    let field = form.index(app.view);
+    let r = centered(area, 56, rows.len() as u16 + 2);
+    let height = usize::from(r.height.saturating_sub(2));
+    let top = (field + 2)
+        .saturating_sub(height)
+        .min(rows.len().saturating_sub(height));
+
+    let title = if height < rows.len() {
+        format!("Filters · {}/{} · ↑↓", field + 1, rows.len())
+    } else {
+        "Filters".to_string()
+    };
+
+    let lines = rows
         .iter()
         .enumerate()
+        .skip(top)
+        .take(height)
         .map(|(i, s)| {
-            let st = if i == field { t.cursor() } else { t.plain() };
-            Line::from(Span::styled(text::pad(&format!(" {s}"), inner), st))
+            let style = if i == field { t.cursor() } else { t.plain() };
+
+            let label = if i == field {
+                s.as_str()
+            } else {
+                s.strip_suffix('▏').unwrap_or(s)
+            };
+
+            Line::from(Span::styled(
+                text::pad(&format!(" {label}"), width + 1),
+                style,
+            ))
         })
         .collect();
-    if r.height < 9 {
-        lines.insert(0, Line::styled(" Filters", t.bold()));
-        t.clear(f, r);
-        f.render_widget(Paragraph::new(lines), r);
-    } else {
-        modal(f, t, r, "Filters", lines);
-    }
+    modal(f, t, r, &title, lines);
 }
 
 fn confirm(f: &mut Frame<'_>, t: Theme, area: Rect, c: &Confirm) {
@@ -837,9 +959,15 @@ fn hints(app: &App) -> Vec<Hint> {
                 hint("Esc clear").essential(),
             ],
         },
-        Mode::Filter { field, .. } => vec![
+        Mode::Filter(form) if form.editing_age() => vec![
+            hint("↑↓ field").compact("↑↓"),
+            hint("Enter apply").essential(),
+            hint("^U clear"),
+            hint("Esc discard").essential(),
+        ],
+        Mode::Filter(form) => vec![
             hint("↑↓ field"),
-            if *field == 0 {
+            if form.editing_size() {
                 hint("Enter close")
             } else {
                 hint("Space/Enter change").compact("Enter change")
@@ -940,6 +1068,12 @@ fn browse_hints(app: &App) -> Vec<Hint> {
             }
         }
         View::Search if !app.queries_lost => {
+            keys.push(hint("f age"));
+
+            if app.search.age.active() {
+                keys.push(hint("c clear age"));
+            }
+
             let edit = hint("/ edit query").compact("/ edit");
             keys.push(if app.provisional() && entry {
                 edit

@@ -8,11 +8,11 @@ use crate::tui::app::{App, Mode, state_label};
 use crate::tui::state::kind_label;
 use crate::tui::text;
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Margin, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 
-fn time(ns: i64, now: i64) -> String {
+fn time(ns: i64, now: i128) -> String {
     if ns == 0 {
         "unavailable".into()
     } else {
@@ -223,14 +223,23 @@ pub fn fields(app: &App, id: NodeId) -> Vec<(&'static str, String)> {
             v.push(("Hard links", n.nlink().to_string()));
         }
         v.push(("Mode", format!("{:o}", n.mode())));
-        v.push(("Modified", time(n.mtime_ns(), app.now_ns)));
-        v.push(("Accessed", time(n.atime_ns(), app.now_ns)));
-        v.push(("Changed", time(n.ctime_ns(), app.now_ns)));
-        v.push(("Created", time(n.btime_ns(), app.now_ns)));
+        let reference = crate::report::age::timestamp_ns(d.result.info().started);
+        v.push(("Modified", time(n.mtime_ns(), reference)));
+        v.push(("Accessed", time(n.atime_ns(), reference)));
+        v.push(("Changed", time(n.ctime_ns(), reference)));
+        v.push(("Created", time(n.btime_ns(), reference)));
     } else {
         v.push(("Identity", "unavailable".into()));
         v.push(("Times", "unavailable".into()));
     }
+
+    if n.is_dir() {
+        v.push((
+            "Directory time",
+            "Own modification time only. Editing a nested file can leave this unchanged.".into(),
+        ));
+    }
+
     if n.mount_point() {
         v.push(("Mount point", "yes".into()));
     }
@@ -354,16 +363,15 @@ pub fn wrapped(app: &App, t: Theme, id: NodeId, width: usize) -> Vec<Line<'stati
     out
 }
 
-/// The details panel's rectangle on a `w`×`h` screen (wide layouts).
-pub fn panel_rect(w: u16, h: u16) -> Rect {
-    let pw = super::PANEL_WIDTH.min(w / 2);
-    Rect::new(w - pw, 2, pw, h.saturating_sub(4))
-}
-
 /// The details modal's rectangle on a `w`×`h` screen.
 pub fn modal_rect(w: u16, h: u16) -> Rect {
     let area = super::footer::layout(Rect::new(0, 0, w, h)).content;
     centered(area, w.saturating_sub(4).max(20), area.height)
+}
+
+fn text_size(outer: Rect) -> (usize, usize) {
+    let inner = outer.inner(Margin::new(1, 1));
+    (usize::from(inner.width), usize::from(inner.height))
 }
 
 /// Inner text size `(width, height)` of the details view currently shown
@@ -373,17 +381,15 @@ pub fn viewport(app: &App) -> Option<(usize, usize)> {
     if w < super::MIN_WIDTH || h < super::MIN_HEIGHT || app.data.is_none() {
         return None;
     }
+
     let r = if matches!(app.mode, Mode::Details) {
         modal_rect(w, h)
-    } else if app.details && app.details_as_panel() {
-        panel_rect(w, h)
     } else {
-        return None;
+        let body = super::body_rect(Rect::new(0, 0, w, h));
+        super::list_layout(app, app.view, body).panel?
     };
-    Some((
-        r.width.saturating_sub(2) as usize,
-        r.height.saturating_sub(2) as usize,
-    ))
+
+    Some(text_size(r))
 }
 
 /// Number of display lines of the details of `id` in the current viewport.
@@ -400,10 +406,7 @@ fn render(
     id: NodeId,
     modal: bool,
 ) -> Option<String> {
-    let (w, h) = (
-        r.width.saturating_sub(2) as usize,
-        r.height.saturating_sub(2) as usize,
-    );
+    let (w, h) = text_size(r);
     let all = wrapped(app, t, id, w);
     let max = all.len().saturating_sub(h);
     let top = app.details_scroll.min(max);

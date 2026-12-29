@@ -728,6 +728,7 @@ tui::sweep::tests::events::scope_input_must_follow_the_first_matching_frame
 native interactive-sweep Real scanner clock, TestBackend goldens and gated session workers require native runtime and ASan.
 tui::sweep::tests::a_delivered_resize_allows_a_fresh_choice
 tui::sweep::tests::a_waiting_resize_resets_the_choice_before_a_key_confirms_it
+tui::sweep::tests::refresh::age_edits_use_no_provider_reads_and_survive_mandatory_refresh
 tui::sweep::tests::refresh::boundaries::aliased_file_removal_preserves_other_excluded_links
 tui::sweep::tests::refresh::boundaries::details_cannot_enter_review_from_the_provisional_frame
 tui::sweep::tests::refresh::boundaries::excluded_mark_cannot_expand_to_a_measured_tree
@@ -843,3 +844,7 @@ execute::mount_paths::tests::complete_paths_and_home_rules_apply_through_binds
 execute::mount_paths::tests::deleted_bind_sources_add_no_location
 execute::mount_paths::tests::roots_use_their_scanned_parent_mount
 execute::mount_paths::tests::unresolved_conflicting_and_hidden_views_fail_closed
+
+A modification-age Validate duration unit conversions, checked arithmetic, signed timestamps, sentinel handling and strict cutoffs without reading the clock.
+report::age::tests::duration_grammar_and_ranges
+report::age::tests::strict_cutoffs_and_unknown_times

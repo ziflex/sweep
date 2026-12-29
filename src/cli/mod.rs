@@ -228,6 +228,7 @@ enum Cmd {
     #[command(after_help = "Examples:
   sweep explore
   sweep explore --home
+  sweep explore --home --newer-than 1w
   sweep explore ~/Developer
   sweep explore --no-theme ~/Developer
   sweep explore ~/Developer ~/.codex ~/.claude
@@ -248,7 +249,8 @@ for permanent deletion with explicit confirmation. Requires an interactive termi
   sweep scan --home
   sweep scan ~/Developer ~/.cache
   sweep scan ~/Library/Caches --depth 3 --top 30
-  sweep scan --min-size 100MB --json")]
+  sweep scan --min-size 100MB --json
+  sweep scan ~/Downloads --older-than 7d --newer-than 30d --depth 2 --json")]
     Scan {
         #[command(flatten)]
         args: ScanArgs,
@@ -257,10 +259,12 @@ for permanent deletion with explicit confirmation. Requires an interactive termi
     },
     /// Find the largest files (default: your home directory)
     #[command(after_help = "Examples:
-  sweep files ~ --min-size 500MB
+  sweep files ~/Downloads --older-than 30d --min-size 100MiB --top 20
   sweep files ~/Developer --top 20 --sort logical")]
     #[command(mut_arg("probe", |arg| arg.help("Accepted for compatibility only. This flag has no effect on files and runs no tools.")))]
     Files {
+        #[command(flatten)]
+        age: AgeArgs,
         /// Only files with at least this allocated size
         #[arg(long, default_value = "100MB")]
         min_size: String,
@@ -364,7 +368,27 @@ An estimate for important writes already includes Free now. JSON v1 keeps the fi
 }
 
 #[derive(Debug, Args)]
+struct AgeArgs {
+    /// Own modification time strictly before scan start minus AGE (e.g. 12h, 30d, 2w)
+    #[arg(long, value_name = "AGE")]
+    older_than: Option<String>,
+    /// Strictly after scan start minus AGE. Use whole positive hours, 24h days or 7d weeks.
+    /// With both bounds, --older-than must be shorter than --newer-than.
+    #[arg(long, value_name = "AGE")]
+    newer_than: Option<String>,
+}
+
+impl AgeArgs {
+    fn parse(&self) -> Result<report::AgeFilter, Fail> {
+        report::AgeFilter::parse(self.older_than.as_deref(), self.newer_than.as_deref())
+            .map_err(|error| usage(format!("--older-than / --newer-than: {error}")))
+    }
+}
+
+#[derive(Debug, Args)]
 struct ScanArgs {
+    #[command(flatten)]
+    age: AgeArgs,
     #[arg(long, help = HOME_HELP)]
     home: bool,
     /// Levels of subdirectories to show under each location (default 1 for paths and --home, 0 for default targets)
@@ -420,6 +444,8 @@ struct ScanInput {
 
 #[derive(Debug, Args)]
 struct ExploreArgs {
+    #[command(flatten)]
+    age: AgeArgs,
     #[arg(long, help = HOME_HELP)]
     home: bool,
     #[arg(long, help = NO_THEME_HELP)]
@@ -476,6 +502,7 @@ impl<'x> Selection<'x> {
 
 /// Explorer settings shared by `sweep explore` and bare `sweep`.
 struct Launch<'x> {
+    age: &'x AgeArgs,
     no_theme: bool,
     sort: &'x str,
     min_size: Option<&'x str>,
@@ -633,6 +660,7 @@ fn dispatch<P: Provider>(d: &mut Deps<'_, P>, cli: Cli, matches: &clap::ArgMatch
             run_explore(
                 d,
                 &Launch {
+                    age: &a.age,
                     no_theme: cli.no_theme,
                     sort: &a.common.sort,
                     min_size: a.min_size.as_deref(),
@@ -650,6 +678,7 @@ fn dispatch<P: Provider>(d: &mut Deps<'_, P>, cli: Cli, matches: &clap::ArgMatch
         Some(Cmd::Explore { args, paths }) => run_explore(
             d,
             &Launch {
+                age: &args.age,
                 no_theme: args.no_theme,
                 sort: &args.sort,
                 min_size: args.min_size.as_deref(),
@@ -664,11 +693,12 @@ fn dispatch<P: Provider>(d: &mut Deps<'_, P>, cli: Cli, matches: &clap::ArgMatch
         ),
         Some(Cmd::Scan { args, paths }) => run_scan(d, &args, Selection::new(args.home, &paths)),
         Some(Cmd::Files {
+            age,
             min_size,
             top,
             common,
             paths,
-        }) => run_files(d, &min_size, top, &common, &paths),
+        }) => run_files(d, &min_size, top, &common, &paths, age.parse()?),
         Some(Cmd::Artifacts {
             ecosystem,
             kind,
@@ -867,6 +897,7 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, selection: Sele
         ));
     }
 
+    let age = l.age.parse()?;
     let workers = worker_count(l.workers)?;
 
     let measure = match l.sort.parse::<SortKey>().map_err(Fail::Usage)? {
@@ -905,7 +936,7 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, selection: Sele
         measure,
         min_size,
         home: d.home.clone(),
-        now: (d.now)(),
+        age,
         theme: explorer_theme(&d.getenv, l.no_theme),
         platform: d.platform,
     };
@@ -991,6 +1022,7 @@ fn validate(t: &ScanInput, sort: &str, top: i64) -> Result<Plan, Fail> {
 }
 
 fn run_scan<P: Provider>(d: &mut Deps<'_, P>, a: &ScanArgs, selection: Selection<'_>) -> Res {
+    let age = a.age.parse()?;
     let mut plan = validate(&a.common.input, &a.common.sort, a.top)?;
     let min_size = match &a.min_size {
         Some(s) => report::parse_size(s).map_err(Fail::Usage)?,
@@ -1047,6 +1079,7 @@ fn run_scan<P: Provider>(d: &mut Deps<'_, P>, a: &ScanArgs, selection: Selection
     meta.labels = labels;
     meta.default_targets = !explicit;
     let opts = Options {
+        age,
         depth,
         top: a.top as usize,
         min_size,
@@ -1214,6 +1247,7 @@ fn run_files<P: Provider>(
     top: i64,
     t: &Traversal,
     paths: &[PathBuf],
+    age: report::AgeFilter,
 ) -> Res {
     let mut plan = validate(&t.input, &t.sort, top)?;
     let min = report::parse_size(min_size).map_err(Fail::Usage)?;
@@ -1232,6 +1266,7 @@ fn run_files<P: Provider>(
     let rep = report::build_files(
         &res,
         Options {
+            age,
             depth: 0,
             top: top as usize,
             min_size: min,
@@ -1643,6 +1678,7 @@ mod tests {
             &[][..],
             &["--home"],
             &["--no-theme"],
+            &["--older-than", "7d", "--newer-than", "30d"],
             &["--exclude", "x"],
             &["--workers", "2"],
             &["--probe"],

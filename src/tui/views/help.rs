@@ -47,11 +47,19 @@ pub const KEYS: &[(&str, &str)] = &[
     ("/", "filter the current list by name (live)"),
     (
         "f / c",
-        "filter form (min size, type, dotfiles, incomplete, ecosystem, role, unclassified) / clear filters",
+        "Explorer filters (size, type, dotfiles, incomplete, labels, age) / clear all · Search age / clear age",
     ),
     (
         "F",
         "search the whole scan (^T type, ^N name/path, >100MB minimum size)",
+    ),
+    (
+        "Age fields",
+        "↑↓ move · Enter applies both · Esc discards · ^U clears a field · blank removes its bound",
+    ),
+    (
+        "Age range",
+        "Strictly older or newer at scan start · positive 2h, 3d or 1w · days are 24h and weeks 7d · older duration must be shorter",
     ),
     ("t", "largest files: size threshold"),
     (
@@ -149,6 +157,7 @@ const NOTES: &[&str] = &[
     "First column: * selected, + included by a selected folder, - contains selected entries. A folder marked - stays unselected.",
     "Nested selections count once in size totals. Unique within the selection counts each shared allocation once.",
     "Labels (Label column, details, artifacts view) say what an entry appears to be and why; ~ inferred, ? ambiguous, ↳ inherited from a parent, + more labels. They never say whether anything may be deleted.",
+    "Age uses the entry’s own modification time. A directory can stay old when a nested file changes. Unknown times are counted separately. Future times pass newer-only filters. Age cannot tell you what to delete.",
     "Only an explicitly confirmed manual Sweep permanently deletes entries.",
     "Pause builds and file syncing before deleting. Changes can make Sweep delete a different file.",
     "If a denied entry is verified to remain, Sweep keeps its branch and can still delete other confirmed entries.",

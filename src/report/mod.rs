@@ -3,26 +3,30 @@
 //! given writer.
 //!
 //! The JSON documents keep the Go prototype's schema version 1, field names
-//! and field order (docs/json-output.md); additions are new enum values only.
+//! and field order (docs/json-output.md); additions are optional fields or new enum values.
 
+pub mod age;
+mod age_tree;
 mod artifacts;
 mod json;
 pub(crate) mod plan;
 mod text;
 pub mod units;
 
+pub use age::AgeFilter;
 pub use json::write_json;
 pub use plan::{PlanOptions, PlanReport, build_plan, write_plan_text};
 pub use units::{format_bytes, format_count, format_size, format_ucount, parse_size, safe};
 
 use crate::platform::Volume;
-use crate::storage::{Issue, NodeId, ScanResult};
+use crate::storage::{Issue, NodeId, ScanResult, Stats};
 use crate::targets::{Presence, Target};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::SystemTime;
 
 /// Version of the JSON output schema. Changes only on incompatible changes;
 /// additive fields and enum values keep the version.
@@ -64,6 +68,7 @@ pub struct Options {
     /// Minimum allocated size. The scan tree keeps incomplete entries
     /// visible, while the files report ranks only measured regular files.
     pub min_size: u64,
+    pub age: AgeFilter,
     pub sort: SortKey,
 }
 
@@ -167,6 +172,12 @@ pub struct Presentation {
     pub top: usize,
     pub min_size_bytes: u64,
     pub sort: SortKey,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub older_than: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub newer_than: Option<String>,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub unknown_mtime: usize,
 }
 
 /// Aggregates of distinct roots; overlapping roots are counted once.
@@ -245,6 +256,9 @@ pub struct Entry<'a> {
     pub children_omitted: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub omitted_allocated_bytes: u64,
+    /// A retained root or ancestor outside the requested age range.
+    #[serde(skip_serializing_if = "is_false")]
+    pub age_context: bool,
     /// Raw name bytes for text rendering.
     #[serde(skip)]
     pub raw_name: Vec<u8>,
@@ -572,10 +586,7 @@ fn ts(ns: i64) -> Option<String> {
 }
 
 fn system_ns(t: SystemTime) -> i64 {
-    match t.duration_since(UNIX_EPOCH) {
-        Ok(d) => i64::try_from(d.as_nanos()).unwrap_or(i64::MAX),
-        Err(e) => -i64::try_from(e.duration().as_nanos()).unwrap_or(i64::MAX),
-    }
+    age::timestamp_ns(t).clamp(-i128::from(i64::MAX), i128::from(i64::MAX)) as i64
 }
 
 fn tool(m: &Meta) -> ToolInfo {
@@ -618,12 +629,15 @@ fn scan_section(res: &ScanResult, m: &Meta) -> ScanSection {
     }
 }
 
-fn presentation(o: &Options) -> Presentation {
+fn presentation(o: &Options, unknown_mtime: usize) -> Presentation {
     Presentation {
         depth: o.depth,
         top: o.top,
         min_size_bytes: o.min_size,
         sort: o.sort,
+        older_than: o.age.older_than(),
+        newer_than: o.age.newer_than(),
+        unknown_mtime,
     }
 }
 
@@ -706,10 +720,15 @@ fn issues_from<E>(
 
 // ---------------------------------------------------------------- builders
 
-#[derive(Clone, Copy)]
+fn passes_size(stats: Stats, minimum: u64) -> bool {
+    stats.allocated >= minimum || !stats.complete()
+}
+
+#[derive(Clone)]
 struct Ctx<'a> {
     res: &'a ScanResult,
     o: Options,
+    age: Option<Arc<age_tree::AgeTree>>,
 }
 
 impl<'a> Ctx<'a> {
@@ -755,31 +774,43 @@ impl<'a> Ctx<'a> {
             accessed_at: ts(n.atime_ns()),
             created_at: ts(n.btime_ns()),
             children: Children {
-                ctx: *self,
+                ctx: self.clone(),
                 depth: depth.saturating_sub(1),
                 shown: Vec::new(),
             },
             children_omitted: 0,
             omitted_allocated_bytes: 0,
+            age_context: self.age.as_ref().is_some_and(|tree| tree.context(id)),
             raw_name: if root {
                 path.clone()
             } else {
                 n.name_bytes().to_vec()
             },
         };
+
         if depth == 0 || n.child_count() == 0 {
             return e;
         }
+
         let mut shown: Vec<(NodeId, (u64, u64))> = Vec::new();
+
         for c in n.children() {
             let cs = self.res.node(c).stats();
-            if self.o.min_size > 0 && cs.allocated < self.o.min_size && cs.complete() {
+
+            if !passes_size(cs, self.o.min_size)
+                || self
+                    .age
+                    .as_ref()
+                    .is_some_and(|tree| !tree.visible(c, depth - 1))
+            {
                 e.children_omitted += 1;
                 e.omitted_allocated_bytes = e.omitted_allocated_bytes.saturating_add(cs.allocated);
                 continue;
             }
+
             shown.push((c, self.key(c)));
         }
+
         // Primary size desc, secondary size desc, then name bytewise
         // (children are stored in name order and the sort is stable).
         shown.sort_by_key(|a| std::cmp::Reverse(a.1));
@@ -801,7 +832,14 @@ impl<'a> Ctx<'a> {
 /// Builds the scan report view model. Rows below the roots are expanded from
 /// `res` while a renderer visits them.
 pub fn build_scan<'a>(res: &'a ScanResult, o: Options, m: &Meta) -> ScanReport<'a> {
-    let ctx = Ctx { res, o };
+    let (age, unknown) = if o.age.active() {
+        let (tree, unknown) = age_tree::AgeTree::build(res, o);
+        (Some(Arc::new(tree)), unknown)
+    } else {
+        (None, 0)
+    };
+
+    let ctx = Ctx { res, o, age };
     let mut not_present = m.not_present.clone();
     let roots = res
         .roots()
@@ -846,7 +884,7 @@ pub fn build_scan<'a>(res: &'a ScanResult, o: Options, m: &Meta) -> ScanReport<'
         tool: tool(m),
         generated_at: units::rfc3339_utc(system_ns(m.now)),
         scan: scan_section(res, m),
-        presentation: presentation(&o),
+        presentation: presentation(&o, unknown),
         totals: totals_of(res.totals(), m.complete(res)),
         roots,
         issues: issues_of(res, m),
@@ -864,14 +902,20 @@ pub fn build_files(res: &ScanResult, o: Options, m: &Meta) -> FilesReport {
         counted: bool,
         mtime: i64,
     }
+
+    let age = o.age.at(res.info().started);
+    let mut unknown = 0;
     let mut rows = Vec::new();
     let mut buf = Vec::new();
+
     for &t in res.trees() {
         res.walk(t, |n| {
             if n.state().skipped() {
                 return false;
             }
-            if n.is_measured_file() && n.allocated() >= o.min_size {
+
+            if n.is_measured_file() && n.allocated() >= o.min_size && age.accepts(&n, &mut unknown)
+            {
                 buf.clear();
                 n.path_bytes(&mut buf);
                 rows.push(Row {
@@ -883,9 +927,11 @@ pub fn build_files(res: &ScanResult, o: Options, m: &Meta) -> FilesReport {
                     mtime: n.mtime_ns(),
                 });
             }
+
             true
         });
     }
+
     rows.sort_by(|a, b| {
         let (ka, kb) = match o.sort {
             SortKey::Allocated => ((a.allocated, a.logical), (b.allocated, b.logical)),
@@ -923,7 +969,7 @@ pub fn build_files(res: &ScanResult, o: Options, m: &Meta) -> FilesReport {
         tool: tool(m),
         generated_at: units::rfc3339_utc(system_ns(m.now)),
         scan: scan_section(res, m),
-        presentation: presentation(&o),
+        presentation: presentation(&o, unknown),
         matched,
         files,
         issues: issues_of(res, m),

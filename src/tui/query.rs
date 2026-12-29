@@ -54,6 +54,7 @@ impl QueryKind {
 /// Global search over names or paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchSpec {
+    pub age: crate::report::AgeFilter,
     pub text: String,
     /// Match the full path instead of the base name.
     pub by_path: bool,
@@ -129,6 +130,7 @@ pub struct Query {
 /// Rows of a list query, in presentation order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Rows {
+    pub unknown_mtime: usize,
     pub rows: Vec<NodeId>,
     /// Sum of the rows' values in the query's measure.
     pub value: u64,
@@ -478,6 +480,7 @@ fn finish_rows(
         m.of(&projection.stats(&res.node(id)))
     });
     Rows {
+        unknown_mtime: 0,
         rows: keyed.into_iter().map(|(_, id)| id).collect(),
         value,
         elapsed: t0.elapsed(),
@@ -497,21 +500,32 @@ fn search_projected(
 ) -> Option<Rows> {
     let t0 = Instant::now();
     let needle = fold(&s.text);
+    let age = s.age.at(res.info().started);
+    let mut unknown = 0;
     let mut keyed = Vec::new();
     let done = walk_paths(res, res.trees(), s.by_path, cancelled, |n, path| {
         if projection.hidden(n.id()) {
             return false;
         }
+
         let hay = if s.by_path { path } else { n.name_bytes() };
+
         if s.kind.accepts(n.kind()) && contains_folded(hay, &needle) {
             let stats = projection.stats(&n);
-            if s.measure.of(&stats) >= s.min_size {
+
+            if s.measure.of(&stats) >= s.min_size && age.accepts(&n, &mut unknown) {
                 keyed.push((s.sort.key.value(&n, &stats, s.measure), n.id()));
             }
         }
+
+        // A directory’s own modification time says nothing about its children.
         true
     });
-    done.then(|| finish_rows(res, projection, keyed, s.sort, s.measure, t0))
+
+    done.then(|| Rows {
+        unknown_mtime: unknown,
+        ..finish_rows(res, projection, keyed, s.sort, s.measure, t0)
+    })
 }
 
 /// Largest measured regular files at or above the threshold in the measure.
@@ -722,6 +736,7 @@ mod tests {
         let (res, [r, a, _, big, small, link]) = fixture();
         let nm = res.node(r).child(b"node_modules").unwrap();
         let spec = SearchSpec {
+            age: Default::default(),
             text: "L".into(),
             by_path: false,
             kind: TypeFilter::All,

@@ -26,6 +26,8 @@ const WAIT: Duration = Duration::from_secs(10);
 mod capacity;
 #[path = "support/diagnostics.rs"]
 mod diagnostics;
+#[path = "support/modification_age.rs"]
+mod modification_age;
 #[path = "support/overview.rs"]
 mod overview;
 #[path = "support/scope.rs"]
@@ -42,15 +44,12 @@ fn request(roots: &[&str]) -> ScanRequest {
 }
 
 fn config(roots: &[&str]) -> Config {
-    let three_days = 3 * 86_400;
-    let now = UNIX_EPOCH
-        + Duration::from_secs(u64::try_from(MEMFS_TIME_NS / 1_000_000_000).unwrap() + three_days);
     Config {
         request: request(roots),
         measure: Measure::Allocated,
         min_size: 0,
         home: "/home/u".into(),
-        now,
+        age: Default::default(),
         theme: sweep::tui::Theme::Mono,
         platform: sweep::platform::Platform::Darwin,
     }
@@ -108,6 +107,52 @@ fn harness(fs: &Arc<MemFs>, roots: &[&str], w: u16, h: u16) -> Harness {
 fn ready(fs: &Arc<MemFs>, roots: &[&str], w: u16, h: u16) -> Harness {
     let mut t = harness(fs, roots, w, h);
     assert!(t.settle(), "scan did not finish: {:?}", t.app().phase);
+    t
+}
+
+// Pin the result before the app or any query can see it. A fixed session
+// clock would leave the scan start (and thus boundary comparisons) live.
+fn install_at(t: &mut Harness, started: SystemTime) {
+    use sweep::tui::Next;
+    let deadline = std::time::Instant::now() + WAIT;
+    let input = crossbeam_channel::never();
+    let signals = crossbeam_channel::never();
+
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let Next::Msg(msg) = t.rt.next(&input, &signals, Some(left)) else {
+            panic!("timed out before the scan result");
+        };
+
+        match msg {
+            Msg::Driver(DriverEvent::Finished {
+                generation,
+                result,
+                labels,
+                locations,
+            }) => {
+                let result = Arc::try_unwrap(result)
+                    .unwrap()
+                    .with_timing(started, Duration::from_secs(1));
+                t.send(Msg::Driver(DriverEvent::Finished {
+                    generation,
+                    result: Arc::new(result),
+                    labels,
+                    locations,
+                }));
+                assert!(t.settle());
+                return;
+            }
+            other => t.send(other),
+        }
+    }
+}
+
+fn golden_ready(fs: &Arc<MemFs>, roots: &[&str], w: u16, h: u16) -> Harness {
+    let mut t = harness(fs, roots, w, h);
+    let start =
+        UNIX_EPOCH + Duration::from_nanos(MEMFS_TIME_NS as u64) + Duration::from_secs(3 * 86_400);
+    install_at(&mut t, start);
     t
 }
 
@@ -1063,10 +1108,19 @@ fn active_view_owns_the_bottom_row() {
         t.chars("f");
         let field = footer_keys(&mut t);
         assert!(field.contains("Enter close") && field.contains("Esc close"));
-        assert!(t.render().contains("Unclassified only:"));
+        assert!(t.render().contains("Minimum size"));
         t.key(KeyCode::Down);
         let field = footer_keys(&mut t);
         assert!(field.contains("Enter change") && !field.contains("Enter close"));
+
+        for _ in 0..5 {
+            t.key(KeyCode::Down);
+        }
+
+        assert!(t.render().contains("Unclassified only:"));
+        t.key(KeyCode::Down);
+        assert!(t.render().contains("Older than:"));
+        assert!(footer_keys(&mut t).contains("Enter apply"));
         t.key(KeyCode::Esc);
         t.chars("4U");
         let keys = footer_keys(&mut t);
@@ -1203,7 +1257,7 @@ fn resize_down_to_too_small_and_back() {
 fn golden_screens() {
     for (w, h) in [(120u16, 40u16), (80, 24), (40, 12)] {
         let fs = fixture();
-        let mut t = ready(&fs, &["/r", "/r/cache", "/nope"], w, h);
+        let mut t = golden_ready(&fs, &["/r", "/r/cache", "/nope"], w, h);
         let sz = format!("{w}x{h}");
         golden(&format!("overview-{sz}"), &t.render());
 
@@ -2159,7 +2213,7 @@ fn deep() -> Arc<MemFs> {
 #[test]
 fn details_scroll_to_the_last_field_in_a_small_terminal() {
     let fs = deep();
-    let mut t = ready(
+    let mut t = golden_ready(
         &fs,
         &["/r/very-long-directory-name-that-will-not-fit"],
         40,
@@ -2191,7 +2245,7 @@ fn details_scroll_to_the_last_field_in_a_small_terminal() {
 #[test]
 fn details_panel_focus_scrolls_instead_of_moving() {
     let fs = deep();
-    let mut t = ready(&fs, &["/r"], 120, 14);
+    let mut t = golden_ready(&fs, &["/r"], 120, 14);
     let before = highlighted_path(&t);
     t.key(KeyCode::Char('I'));
     assert!(t.app().details && t.app().details_focus);
@@ -2207,12 +2261,101 @@ fn details_panel_focus_scrolls_instead_of_moving() {
             .lines()
             .nth(12)
             .unwrap()
-            .ends_with("Details · ↑1 ↓10 more")
+            .ends_with("Details · ↑1 ↓13 more")
     );
     assert!(footer_keys(&mut t).contains("↑↓ move"));
     t.key(KeyCode::Char('j'));
     assert_ne!(highlighted_path(&t), before, "unfocused: j moves");
     assert_eq!(t.app().details_scroll, 0, "a new entry starts at the top");
+}
+
+fn check_directory_scroll(t: &mut Harness, dir: &str, hidden: usize) {
+    assert_eq!(highlighted_path(t), dir);
+    t.key(KeyCode::End);
+    let end = t.render();
+    let status = end.lines().nth_back(1).unwrap();
+    assert!(
+        end.contains("Directory time Own modification time only.")
+            && end.contains("Editing a nested file can")
+            && end.contains("leave this unchanged.")
+            && status.ends_with(&format!("↑{hidden}")),
+        "{end}"
+    );
+    t.key(KeyCode::PageDown);
+    assert_eq!(t.render(), end);
+
+    t.key(KeyCode::Home);
+    let top = t.render();
+    let status = top.lines().nth_back(1).unwrap();
+    assert!(
+        top.contains("│Path") && status.ends_with(&format!("↓{hidden} more")),
+        "{top}"
+    );
+    assert_eq!(t.app().details_scroll, 0);
+    assert_eq!(highlighted_path(t), dir);
+}
+
+fn check_age_panel_end(view: View) {
+    let mut t = golden_ready(&deep(), &["/r"], 120, 14);
+    let dir = highlighted_path(&t);
+
+    if view == View::Search {
+        t.chars("5/very-long-directory");
+        t.key(KeyCode::Enter);
+        assert!(t.settle());
+    }
+
+    // The directory wraps to 22 lines in the panel. Eight fit without
+    // the age row and seven with it.
+    assert_eq!(t.app().view, view);
+    t.chars("I");
+    assert!(t.app().details_focus);
+    assert_eq!(t.app().list_height(), 9);
+    check_directory_scroll(&mut t, &dir, 14);
+    t.key(KeyCode::Esc);
+
+    t.chars("f");
+    t.key(KeyCode::Up); // Newer than is the last field in both views.
+    t.chars("1w");
+    t.key(KeyCode::Enter);
+    assert!(t.settle());
+    t.chars("I");
+    assert!(t.app().details_focus);
+    assert!(t.render().contains("Age <1w"));
+    assert_eq!(t.app().list_height(), 8);
+    check_directory_scroll(&mut t, &dir, 15);
+    t.key(KeyCode::PageDown);
+    assert_eq!(t.app().details_scroll, 7);
+
+    // The modal covers the summary and has ten text rows. Resizing at
+    // the end must clamp to its last page without losing the entry.
+    t.key(KeyCode::End);
+    t.resize(119, 14);
+    assert_eq!(t.app().mode, Mode::Details);
+    assert_eq!(t.app().details_scroll, 8);
+    t.key(KeyCode::Home);
+    check_directory_scroll(&mut t, &dir, 8);
+    t.resize(120, 14);
+    assert!(t.app().details && t.app().details_focus);
+    check_directory_scroll(&mut t, &dir, 15);
+
+    t.key(KeyCode::Esc);
+    t.chars("c");
+    assert!(t.settle());
+    t.chars("I");
+    assert!(!t.render().contains("Age <1w"));
+    assert_eq!(t.app().list_height(), 9);
+    check_directory_scroll(&mut t, &dir, 14);
+}
+
+#[test]
+fn explorer_age_panel_reaches_last_line() {
+    check_age_panel_end(View::Explorer);
+}
+
+#[test]
+fn search_age_panel_reaches_last_line() {
+    check_age_panel_end(View::Search);
 }
 
 #[test]

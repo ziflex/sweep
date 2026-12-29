@@ -38,7 +38,8 @@ and writes nothing to stdout. Progress requires a terminal on stderr with
 
 Both platforms share `--exclude`, `--workers` and `--probe` with `scan`.
 macOS also accepts `--cross-devices`. Use `--sort allocated|logical`
-to set the initial measure and `--min-size` to set the initial filter.
+to set the initial measure and `--min-size`, `--older-than` and
+`--newer-than` to set the initial Explorer filters.
 
 ## Themes
 
@@ -526,7 +527,8 @@ unavailable and never starts preparation.
 | `m` | measure: allocated → logical → unique |
 | `s` / `S` | sort key (size, name, modified, entries, type) / reverse |
 | `/` | filter the current list by name (live) |
-| `f` / `c` | filter form (min size, type, dotfiles, incomplete only, ecosystem, role, unclassified only) / clear filters |
+| `f` / `c` in Explorer | edit filters (min size, type, dotfiles, incomplete only, ecosystem, role, unclassified only, modification age) / clear filters |
+| `f` / `c` in Search results | edit / clear Search's modification age bounds |
 | `F` | search the whole scan (^T type, ^N name/path, `>100MB` minimum size token) |
 | `t` | largest files: size threshold (default 100 MB) |
 | `g` / `u` · Enter · Esc (artifacts view) | cycle the grouping (ecosystem, kind, location, confidence) / where unclassified storage sits · open a group, or go to an artifact's location · back |
@@ -551,12 +553,38 @@ unavailable and never starts preparation.
 | `q` | quit (in a dialog: answers/closes it) |
 | `?` · Esc | help · close a dialog or leave an input |
 
-Text inputs (`/`, `F`, `t`, the filter form's size field and the directory
+Text inputs (`/`, `F`, `t`, the filter form's size and age fields and the directory
 editor) capture every printable key. Typing `q`, `j` or `r` there never
 navigates, quits or rescans. The directory editor rejects bracketed paste
 containing control characters. Other inputs remove those characters and
 insert the text as one line. Outside an input, including during manual
 confirmation, Sweep ignores pasted text.
+
+### Modification age
+
+In Explorer press `f`, then ↑ twice to reach **Older than**. In Search
+finish typing with Enter and press `f` in the results. Enter a duration
+like `7d`, Tab to **Newer than** and enter `30d`. Press Enter to apply
+both bounds together. Esc discards the age draft. An invalid range keeps
+the previous results. Ctrl+U clears the current field. Leave either field
+blank for an open range. Use `c` outside the form to clear all Explorer
+filters or just Search's age bounds.
+
+The two views keep separate bounds. Search works with age alone or with
+name, path, type and `>SIZE`. It still visits children of a directory
+outside the range. The age row shows active bounds and counts unknown
+times among otherwise eligible entries. For example, `Age >7d <30d`
+excludes both endpoints. See the [duration rules](cli.md#modification-age).
+
+Details and filters use the installed scan's start and the entry's own
+modification time. A nested file can change without updating its directory's
+time. Editing filters reads only the installed scan. Hidden marks still
+count and a marked directory still includes every filtered child.
+
+Installing a rescan (`r` or `R`) or a mandatory refresh evaluates retained
+durations against the new start time. Changing scope with `O` keeps Explorer
+filters and resets Search with its query on success. A failed or cancelled
+scope change leaves the previous scan and results in place.
 
 ## Manual Sweep
 

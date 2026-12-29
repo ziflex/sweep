@@ -1343,3 +1343,73 @@ fn scope_switch_waits_for_a_successful_mandatory_refresh() {
     assert_eq!(t.app().result().unwrap().totals().allocated, 17);
     assert_eq!(calls.load(Ordering::SeqCst), 3);
 }
+
+#[test]
+fn age_edits_use_no_provider_reads_and_survive_mandatory_refresh() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/build/output", 4096, 8192)
+        .file("/r/keep", 100, 100)
+        .set_mtime("/r/build", i64::MAX)
+        .set_mtime("/r/keep", 1);
+    let Case { mut t, calls, .. } = fixture_case(fs.clone(), Behavior::Remove, false);
+    assert!(t.settle());
+    let reads = fs.stats.reads.load(Ordering::SeqCst);
+    let selected = t.app().selection.clone();
+    assert_eq!(selected.set, [node(&t, "/r/build")].into());
+    assert_eq!(selected.totals.allocated, 8192);
+    t.chars("f");
+    t.key(KeyCode::Up);
+    t.key(KeyCode::Up);
+    t.chars("7d");
+    t.key(KeyCode::Enter);
+    let age = t.app().filter.age;
+    assert!(age.active());
+    assert_eq!(
+        t.app().explorer.listing.as_ref().unwrap().rows,
+        [node(&t, "/r/keep")]
+    );
+    t.chars("5f7d");
+    t.key(KeyCode::Enter);
+    assert!(t.settle());
+    t.resize(40, 10);
+    assert!(t.render().contains("Age >7d"));
+    t.chars("c2");
+    assert!(t.settle());
+    assert_eq!(t.app().selection.set, selected.set);
+    assert_eq!(t.app().selection.local, selected.local);
+    assert_eq!(t.app().selection.totals, selected.totals);
+    let after = fs.stats.reads.load(Ordering::SeqCst);
+    println!(
+        "Provider reads {reads} -> {after}, hidden marks {}, selected bytes {}",
+        selected.totals.selected, selected.totals.allocated
+    );
+    assert_eq!(after, reads);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // Keep the ordinary confirmation sequence and simulated adapter. While
+    // refresh waits, a changed mtime is invisible to both views.
+    t.resize(100, 18);
+    t.chars("c");
+    let mut gate = blocked(&mut t, &fs);
+    assert!(t.render().contains("2 confirmed removed"));
+    t.key(KeyCode::Esc);
+    t.chars("f");
+    t.key(KeyCode::Up);
+    t.key(KeyCode::Up);
+    t.chars("7d");
+    t.key(KeyCode::Enter);
+    t.chars("5f7d");
+    t.key(KeyCode::Enter);
+    assert!(t.pump_until(WAIT, |a| a.search.list.pending.is_none()));
+    fs.set_mtime("/r/keep", i64::MAX);
+    assert!(t.render().contains("/r/keep"), "{}", t.render());
+    gate.release();
+    assert!(t.settle());
+    assert_eq!(t.app().filter.age, age);
+    assert_eq!(t.app().search.age, age);
+    assert!(!t.render().contains("/r/keep"));
+    t.chars("2");
+    assert!(t.app().explorer.listing.as_ref().unwrap().rows.is_empty());
+    t.chars("c");
+    assert_eq!(t.app().highlighted(), Some(node(&t, "/r/keep")));
+}

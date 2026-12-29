@@ -1,0 +1,18 @@
+ sweep  1  Explorer  3  4  5  6  7                                          allocated · sort size ↓
+ /r  INCOMPLETE
+ Age >7d <30d · 1 unknown
+         Size                 % Type  Label            Name                         Items Modified
+*    104.9 MB ▌            4.6% file                   jan12                              2026-01-12
+     104.9 MB ▌            4.6% file                   link                               2026-01-12
+
+
+
+
+
+
+
+
+
+
+ filter: ≥ 104.9 MB · 7 hidden (2.1 GB)   ● 1 selected · 104.9 MB allocated
+ ↑↓ move  ← up  Enter open  Space mark  / filter  f filters  c clear  s/S sort  ? help  q quit

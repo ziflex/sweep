@@ -1,4 +1,4 @@
-┌ Filters ─────────────────────────────┐
+┌ Filters · 1/9 · ↑↓ ──────────────────┐
 │ Minimum size (allocated): ▏          │
 │ Type:              all               │
 │ Hide dotfiles:     no                │
@@ -6,7 +6,7 @@
 │ Ecosystem:         any               │
 │ Role:              any               │
 │ Unclassified only: no                │
+│ Older than:                          │
 └──────────────────────────────────────┘
-
  Filters never change totals.
  ↑↓ field Enter close ^R reset Esc close

@@ -138,6 +138,68 @@ fn wait_for_scope_redraw(pty: &mut Pty) {
 }
 
 #[test]
+fn age_fields_survive_resize_and_scope_changes_reset_search() {
+    let (_dir, home) = home();
+    File::open(home.join("proj/big.bin"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000))
+        .unwrap();
+    let mut pty = Pty::open(100, 18);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let child = sweep(&home)
+        .args(["explore", "proj", "--older-than", "30d"])
+        .stdin(pty.stdio())
+        .stdout(pty.stdio())
+        .stderr(pty.stdio())
+        .spawn()
+        .unwrap();
+    pty.wait_screen(100, 18, |s| {
+        s.contains("Age >30d") && s.contains("big.bin") && !s.contains("src/")
+    });
+    pty.send(b"f\x1b[A");
+    pty.wait_screen(100, 18, |s| {
+        s.contains("Newer than:") && s.contains("Enter apply")
+    });
+    tcsetwinsize(
+        &pty.slave,
+        Winsize {
+            ws_row: 10,
+            ws_col: 40,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )
+    .unwrap();
+    kill_process(Pid::from_child(&child), Signal::WINCH).unwrap();
+    pty.wait_screen(40, 10, |s| s.contains("9/9") && s.contains("Esc discard"));
+    pty.send(b"\x1b[200~1w\x1b[201~\r");
+    pty.wait_screen(40, 10, |s| {
+        s.contains("Older duration must be < newer duration")
+    });
+    pty.send(b"\x15\r");
+    pty.wait_screen(40, 10, |s| {
+        s.contains("Age >30d") && !s.contains("Newer than:")
+    });
+    pty.send(b"5f1w\r");
+    pty.wait_screen(40, 10, |s| s.contains("Age >1w") && s.contains("big.bin"));
+    pty.send(b"Oj\r");
+    pty.wait_screen(40, 10, |s| s.contains("Preview") && s.contains("[Scan]"));
+    pty.send(b"\r");
+    pty.wait_screen(40, 10, |s| {
+        s.contains("Age >30d") && s.contains("hidden by filters")
+    });
+    wait_for_scope_redraw(&mut pty);
+    pty.send(b"5");
+    pty.wait_screen(40, 10, |s| {
+        s.contains("Type to search") && !s.contains("Age >")
+    });
+    pty.send(b"q");
+    assert_eq!(wait_exit(child).code(), Some(0));
+    pty.drain();
+    assert_restored(&pty, &before);
+}
+
+#[test]
 fn scope_preview_resizes_cancels_and_returns_to_both_projects() {
     let (_dir, home) = home();
     let mut pty = Pty::open(100, 18);
@@ -1140,7 +1202,7 @@ fn child_session(fs: &Arc<MemFs>, case: &str, slot: &Arc<TuiSlot>) -> i32 {
         measure: Measure::Allocated,
         min_size: 0,
         home: "/home/u".into(),
-        now: std::time::SystemTime::now(),
+        age: Default::default(),
         theme: sweep::tui::Theme::Mono,
         platform: sweep::platform::Platform::Darwin,
     };

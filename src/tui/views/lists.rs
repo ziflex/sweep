@@ -265,6 +265,9 @@ pub(super) fn render_search(f: &mut Frame<'_>, app: &App, t: Theme, context: Rec
             area,
         ),
         Some(r) => draw_rows(f, app, t, area, &r.rows, s.list.cursor, cols),
+        None if s.list.pending.is_some() => {
+            f.render_widget(Paragraph::new(Span::styled(" Searching…", t.dim())), area)
+        }
         None => f.render_widget(
             Paragraph::new(Span::styled(
                 " Type to search names in the whole scan. Nothing is read from disk.",

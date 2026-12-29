@@ -419,12 +419,16 @@ pub fn build_artifacts(
         tool: tool(m),
         generated_at: units::rfc3339_utc(system_ns(m.now)),
         scan: scan_section(res, m),
-        presentation: presentation(&super::Options {
-            depth: 0,
-            top: o.top,
-            min_size: o.min_size,
-            sort: o.sort,
-        }),
+        presentation: presentation(
+            &super::Options {
+                depth: 0,
+                top: o.top,
+                min_size: o.min_size,
+                sort: o.sort,
+                age: Default::default(),
+            },
+            0,
+        ),
         classification: ClassificationSection {
             ruleset_version: crate::classify::rules::RULESET_VERSION,
             rules: crate::classify::rules::applicable(cls.platform()),

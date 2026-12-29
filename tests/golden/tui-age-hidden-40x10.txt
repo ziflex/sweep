@@ -1,0 +1,10 @@
+ sweep  1       allocated · sort size ↓
+ /r  INCOMPLETE
+ Age >20d <30d · 1 unknown · f age
+         Size Name
+ (9 entries hidden by filters)
+
+
+
+ filte… 9 hidden · 1 selected · 104.9 MB
+ ← up  / filter  c clear  ? help  q quit

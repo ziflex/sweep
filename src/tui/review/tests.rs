@@ -115,7 +115,7 @@ fn competing_views_keep_their_measurements_in_review_and_cannot_be_selected() {
     };
     use crate::scanner::Exclude;
     use crate::tui::{Config, ScanRequest, Scope, driver::DriverEvent};
-    use std::time::{Instant, SystemTime};
+    use std::time::Instant;
     let mut left = Fx::new(b"/a");
     let mut right = Fx::new(b"/b");
     for (f, n) in [(&mut left, 10), (&mut right, 100)] {
@@ -142,7 +142,7 @@ fn competing_views_keep_their_measurements_in_review_and_cannot_be_selected() {
         measure: Measure::Allocated,
         min_size: 0,
         home: "/home/u".into(),
-        now: SystemTime::UNIX_EPOCH,
+        age: Default::default(),
         theme: crate::tui::Theme::Mono,
         platform: crate::platform::Platform::Darwin,
     };

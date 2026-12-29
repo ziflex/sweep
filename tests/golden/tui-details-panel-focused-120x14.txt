@@ -10,5 +10,5 @@
                                                                           │Logical        4.1 KB                       │
                                                                           │Unique (scan)  4.1 KB                       │
                                                                           └────────────────────────────────────────────┘
-                                                                                                             ↑1 ↓10 more
+                                                                                                             ↑1 ↓13 more
  ↑↓ scroll · PgUp/PgDn page · Home/End first/last · i close · Esc back to list

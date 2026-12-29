@@ -19,9 +19,9 @@
                                                                           │Accessed       2024-01-02T03:04:05Z (3d ago)│
                                                                           │Changed        2024-01-02T03:04:05Z (3d ago)│
                                                                           │Created        2024-01-02T03:04:05Z (3d ago)│
-                                                                          │                                            │
-                                                                          │                                            │
-                                                                          │                                            │
+                                                                          │Directory time Own modification time only.  │
+                                                                          │               Editing a nested file can    │
+                                                                          │               leave this unchanged.        │
                                                                           │                                            │
                                                                           │                                            │
                                                                           │                                            │
