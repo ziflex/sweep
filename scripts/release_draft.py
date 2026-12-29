@@ -404,7 +404,9 @@ def main():
             with open(output, "a") as stream:
                 print("receipt=" + receipt(version, revision, release["id"], pins), file=stream)
         report(f"Draft {release['id']} for {tag} holds exactly these "
-               f"{len(assembly.assets)} files. Review and publish it by hand.")
+               f"{len(assembly.assets)} files. Hold the draft until Confirm draft and this "
+               "Release attempt both succeed. If either fails, leave it unpublished and "
+               "investigate before any retry.")
     except Unfinished as error:
         report(f"FAIL · {error}\n\n{error.recovery}")
         return 1

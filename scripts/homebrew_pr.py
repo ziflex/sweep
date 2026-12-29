@@ -2,6 +2,7 @@
 """Propose a validated Sweep formula or check its pull request from trusted main."""
 
 import argparse
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -10,9 +11,9 @@ import subprocess
 import tempfile
 
 import release_archive as archive
-from homebrew_evidence import DISTINCTION, Evidence, NUMBER, WEB, WORKFLOW
+from homebrew_evidence import DISTINCTION, Evidence, NUMBER, Validation, WEB, WORKFLOW
 from release_archive import TARGETS, Failure, require
-from release_homebrew import (FORMULA, MAIN, REPO, VERSION, api, formula, git, published,
+from release_homebrew import (FORMULA, MAIN, REPO, VERSION, Release, api, formula, git, published,
                               requested_tag, version_of)
 
 PREFIX = "automation/homebrew/v"
@@ -216,6 +217,14 @@ def proposal_commit(original):
     return commit
 
 
+@dataclass(frozen=True)
+class Proposal:
+    head: str
+    release: Release
+    validation: Validation
+    text: dict
+
+
 def verified_branch(repo, version, tip, evidence, *, pull=None, allow_update=False):
     """Recover the original validation from a branch, including a partial create."""
     branch = PREFIX + version
@@ -249,7 +258,7 @@ def verified_branch(repo, version, tip, evidence, *, pull=None, allow_update=Fal
     text = description(release, old, original, validation)
     if pull:
         require(all(pull[key] == value for key, value in text.items()), "proposal text was edited")
-    return text, validation, release
+    return Proposal(head, release, validation, text)
 
 
 def open_proposals():
@@ -285,15 +294,15 @@ def summary(version, result, pull=None):
     report(f"### Homebrew v{version} · {result}{link}")
 
 
-def recheck(pull, *, allow_closed=False):
+def recheck(pull, *, allow_closed=False, phase="supersession"):
     latest = api(f"pulls/{pull['number']}")
     check_owner(latest, pull["head"]["ref"], pull["head"]["sha"], allow_closed=allow_closed)
-    require(latest["title"] == pull["title"] and latest["body"] == pull["body"],
-            f"PR #{pull['number']} changed during supersession")
+    require(latest["number"] == pull["number"] and latest["title"] == pull["title"]
+            and latest["body"] == pull["body"], f"PR #{pull['number']} changed during {phase}")
     return latest["state"] == "open"
 
 
-def link_successor(older, successor):
+def link_successor(older, successor, still_open):
     # A PATCH of the PR body can overwrite a maintainer edit made after
     # our last read. Leave the description alone, even when closing.
     path = f"issues/{older['number']}/comments"
@@ -303,7 +312,7 @@ def link_successor(older, successor):
         return any((comment["user"] or {}).get("login") == BOT and comment["body"] == message
                    for comment in api(path + "?per_page=100", paginate=True))
 
-    if not linked():
+    if not linked() and still_open():
         write(path, dict(body=message))
         require(linked(), "could not confirm successor link")
 
@@ -311,14 +320,16 @@ def link_successor(older, successor):
 def supersede(repo, tip, active, triggering, evidence):
     winner = max(active, key=version_key)
     successor = active[winner]
-    _, signed, winning = verified_branch(repo, winner, tip, evidence, pull=successor)
-    require(ready(repo, tip, winning), "main changed during verification")
-    if signed != triggering:
-        report(signed.summary(f"Signed proposal for v{winner}"))
+    winning = verified_branch(repo, winner, tip, evidence, pull=successor)
+    recheck(successor)
+    require(ready(repo, tip, winning.release), "main changed during verification")
+    if winning.validation != triggering:
+        report(winning.validation.summary(f"Signed proposal for v{winner}"))
     summary(winner, "Ready for maintainer review", successor)
 
     def still_open(older, losing):
-        require(ready(repo, tip, winning) and ready(repo, tip, losing), "main changed during supersession")
+        require(ready(repo, tip, winning.release) and ready(repo, tip, losing.release),
+                "main changed during supersession")
         recheck(successor)
         return recheck(older, allow_closed=True)
 
@@ -327,14 +338,12 @@ def supersede(repo, tip, active, triggering, evidence):
         if version == winner:
             continue
         try:
-            _, _, losing = verified_branch(repo, version, tip, evidence, pull=older)
+            losing = verified_branch(repo, version, tip, evidence, pull=older)
         except Failure as error:
             conflicts.append(f"PR #{older['number']}: {error}")
             continue
 
-        if not still_open(older, losing):
-            continue
-        link_successor(older, successor)
+        link_successor(older, successor, lambda: still_open(older, losing))
         if not still_open(older, losing):
             continue
         write(f"pulls/{older['number']}", dict(state="closed"), "PATCH")
@@ -375,13 +384,15 @@ def propose(repo, tag, proof):
             if not git(repo, "ls-remote", "--refs", "origin", "refs/heads/" + branch):
                 if not create_branch(repo, tip, release, validation):
                     continue
-            text, _, original = verified_branch(repo, version, tip, evidence)
-            require(original == release, "release changed since validation")
+            proposal = verified_branch(repo, version, tip, evidence)
+            require(proposal.release == release, "release changed since validation")
+            require(not closed_proposal(branch), "proposal closed during verification, check for a hold")
+            if any(version_key(v) >= version_key(version) for v in open_proposals()):
+                continue
+            require(fetch(repo, "refs/heads/" + branch) == proposal.head, "proposal branch changed")
             if not ready(repo, tip, release):
                 continue
-            require(not closed_proposal(branch), "proposal closed during verification, check for a hold")
-            require(version not in open_proposals(), "proposal appeared during verification, retry")
-            write("pulls", dict(head=branch, base="main", draft=False, **text))
+            write("pulls", dict(head=branch, base="main", draft=False, **proposal.text))
             active = open_proposals()
             require(version in active, "could not confirm PR creation, check Actions PR permissions "
                     "after HTTP 403. Leave the signed branch intact and retry from main")
@@ -413,12 +424,14 @@ def check_pr(repo):
     version = proposed[0]
     pull = api(f"pulls/{pr_number}")
     require(pull["head"]["sha"] == head, "PR head changed")
-    _, _, release = verified_branch(repo, version, tip, Evidence(), pull=pull, allow_update=True)
+    proposal = verified_branch(repo, version, tip, Evidence(), pull=pull, allow_update=True)
     active = open_proposals()
-    require(version in active and active[version]["head"]["sha"] == head
+    require(version in active and active[version]["number"] == pr_number
+            and active[version]["head"]["sha"] == head
             and max(active, key=version_key) == version,
             "a newer proposal is open or this proposal is no longer open")
-    require(ready(repo, tip, release), "main changed, rerun the check")
+    require(ready(repo, tip, proposal.release), "main changed, rerun the check")
+    recheck(pull, phase="formula review")
     print(f"Verified {FORMULA} v{version} at {head} against main {tip}")
 
 

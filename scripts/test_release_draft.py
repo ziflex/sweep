@@ -665,11 +665,12 @@ class Command(Release):
             self.assertEqual(stopped.exception.code, 2)
         self.assertEqual(self.github.calls, [])
 
-    def test_draft_is_reported_for_manual_publication(self):
+    def test_draft_is_held_until_receipt_and_attempt_succeed(self):
         status, out = self.main()
         self.assertEqual(status, 0)
         self.assertIn("Draft 1001 for v9.8.7 holds exactly these 4 files", out)
-        self.assertIn("publish it by hand", out)
+        self.assertIn("Hold the draft until Confirm draft and this Release attempt both succeed", out)
+        self.assertNotIn("publish it by hand", out)
         self.assertEqual(len(self.github.writes), 1)
 
     def test_tag_must_name_the_packaged_version(self):

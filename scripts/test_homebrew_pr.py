@@ -390,6 +390,60 @@ class Publication(Remote):
         self.assertEqual(len(self.pulls), 1)
         self.assertIn("Ubuntu public verification 10001, attempt 1", self.pulls[1]["body"])
 
+    def change_before_pr(self, change, reason):
+        # The branch has been created by the denied POST. The retry must
+        # recheck it and its inputs after looking up concurrent proposals.
+        self.deny.add("pulls")
+        with self.assertRaisesRegex(Failure, "403"):
+            self.propose()
+        self.deny.clear()
+        before = list(self.writes)
+        listing = "pulls?state=open&per_page=100"
+        def initial():
+            self.before[listing] = change
+        self.before[listing] = initial
+        with self.assertRaisesRegex(Failure, reason):
+            self.propose()
+        self.assertEqual(self.writes, before)
+        self.assertFalse(self.pulls)
+
+    def test_release_replaced_during_final_pr_lookup(self):
+        def replace_release():
+            self.releases["v0.9.0"] = replace(release("0.9.0"), release_id=999)
+        self.change_before_pr(replace_release, "release changed")
+
+    def test_branch_moved_during_final_pr_lookup(self):
+        def move():
+            git(self.remote, "update-ref", "refs/heads/" + PREFIX + "0.9.0", self.main)
+        self.change_before_pr(move, "branch changed")
+
+    def test_tooling_advanced_during_final_pr_lookup(self):
+        self.change_before_pr(lambda: self.advance("scripts/homebrew_evidence.py", b"new"),
+                              "tooling changed")
+
+    def test_edited_during_public_verification_cannot_pass_review(self):
+        self.propose()
+        original = self.pulls[1]
+        before = self.writes.copy()
+        for change in (dict(body="hold"), dict(title="wait"), dict(draft=True),
+                       dict(user=dict(login="maintainer"))):
+            def edit(value):
+                self.pulls[1] = original | change
+                return self.attested[value.version]
+            with self.subTest(change=change), patch.object(evidence, "verify_public", edit), \
+                    self.assertRaisesRegex(Failure, "changed during formula review|ownership"):
+                self.check()
+            self.pulls[1] = original
+        self.assertEqual(self.writes, before)
+
+    def test_cancelled_after_upload_does_not_authorize_a_proposal(self):
+        def cancelled(records):
+            records[1].update(conclusion="cancelled")
+            records[1]["jobs"][-1]["steps"].pop()
+        with self.assertRaisesRegex(Failure, "missing or ambiguous Release draft"):
+            self.propose(change=cancelled)
+        self.assertFalse(self.writes)
+
     def test_block_before_first_write_on_changes_during_verification(self):
         value = self.releases["v0.9.0"]
         for field in ("release_id", "assets", "revision"):

@@ -602,8 +602,9 @@ Before tagging, confirm distribution approval, including the
    does it repeat the checks and create a GitHub **draft** with the notes
    and the same bytes. It is the only job that can write. GitHub adds
    separate source archives. Reports and symbols stay on the runners.
-5. Review the draft notes and all four assets in GitHub. When ready, click
-   **Publish release**. Only a maintainer publishes.
+5. First confirm that **Confirm draft** recorded a receipt and that
+   the same Release attempt succeeded. Review the draft notes and all
+   four assets in GitHub. Only a maintainer clicks **Publish release**.
 
 Before the draft job calls GitHub, `scripts/release_draft.py`:
 
@@ -737,6 +738,7 @@ repair a tag run.
 | `attested files differ from the release files` | No draft was created. The two assemblies of one job disagreed, which the same inputs cannot produce. Treat the runner as compromised or broken: do not retry on it, and investigate before a new attempt. |
 | A package job failed | This run did not attempt an upload to Releases. Fix a runner or network problem with **Re-run failed jobs**. The encrypted packages that passed are kept for one day. After that, re-run all jobs. A code change needs a new version and tag. |
 | `not qualified` or a mismatch | This run stopped before creating a draft. Re-run all jobs so each package and its digest come from the same attempt. |
+| Draft uploaded but receipt or Release attempt missing, failed or cancelled | Hold the draft unpublished for maintainer investigation. Another run cannot adopt this upload or supply its missing receipt. If the original attempt cannot be confirmed, qualify a new version. |
 | `a release or draft already exists` | Nothing changed. Inspect that release first. |
 | `incomplete draft` | Inspect the ID, author, tag and missing or changed files in the summary. A concurrent writer may own the draft. Leave it intact and resolve the discrepancy with its author before continuing. |
 | Published or multiple releases | Stop. Check the listed IDs and publication history with the other maintainers. |
