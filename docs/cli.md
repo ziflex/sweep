@@ -136,7 +136,10 @@ sibling named `dev1` alone.
 
 If the default targets do not account for your disk usage, add `--home` to
 bare `sweep`, `explore` or `scan`. It replaces the default targets with one
-root, your home directory, exactly as if you had named `~`.
+root, your home directory. Naming `~` explicitly scans the same location.
+[Overview](tui.md#what-overview-covers) distinguishes **Home** from a
+**Selected path**. Press **O** to [switch locations](tui.md#change-scan-scope)
+without quitting.
 
 ```sh
 sweep --home
@@ -392,6 +395,17 @@ All requested roots remain, with `[context]` on roots and ancestors needed
 to reach matches within depth. A rejected parent can have a matching child.
 The per-directory row limit still applies. Traversal, totals, issues and
 ordinary scan completeness do not change.
+
+To check one project, replace `PROJECT` with its path in both commands.
+The first lists large files last modified more than 30 days ago. The
+second shows which top-level entries have changes from the past week.
+Compare a folder's `modified_at` with `tree_modified.modified_at` and
+check `tree_modified.path` for the contributor, even below depth 1.
+
+```sh
+sweep files PROJECT --older-than 30d --min-size 100MiB
+sweep scan PROJECT --age-source tree --newer-than 7d --depth 1 --json
+```
 
 Modification times cannot establish last access, use or whether to delete.
 See the [Explorer controls](tui.md#modification-age) and

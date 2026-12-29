@@ -6,6 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use sweep::platform::Platform;
 
 const HOME: &str = "/home/u";
+const PROJECT: &str = "/work/project";
+const ARCHIVE: &str = "/work/project/archive";
+const PROJECT_SIZE: u64 = 128 << 20;
 
 fn preview(t: &mut Harness, keys: &str) -> String {
     t.chars("O");
@@ -29,6 +32,17 @@ fn confirm(t: &mut Harness) {
     assert!(t.app().phase.scanning());
 }
 
+fn default_targets(driver: &DriverEnv) -> sweep::targets::Resolution {
+    sweep::targets::resolve_observed(
+        driver.platform,
+        HOME.into(),
+        &*driver.getenv,
+        &*driver.read_file,
+        None,
+        &|| false,
+    )
+}
+
 fn installed(t: &mut Harness, scope: &Scope, roots: &[PathBuf], bytes: u64, title: &str) {
     assert!(t.settle());
     let data = t.app().data.as_ref().unwrap();
@@ -46,10 +60,161 @@ fn installed(t: &mut Harness, scope: &Scope, roots: &[PathBuf], bytes: u64, titl
     assert!(t.app().analysis().unwrap().belongs_to(&data.result));
     t.chars("1");
     let frame = t.render();
+    let allocated = format!("Allocated {}", sweep::report::format_bytes(bytes));
     assert!(
-        frame.contains(title) && frame.contains("Complete for this scope"),
+        frame.contains(title)
+            && frame.contains("Complete for this scope")
+            && frame.contains(&allocated),
         "{frame}"
     );
+}
+
+fn check_cargo_only_defaults(t: &mut Harness, resolved: &sweep::targets::Resolution) {
+    let roots: Vec<_> = resolved.targets().iter().map(|r| r.path.clone()).collect();
+    let missing: Vec<_> = resolved
+        .targets()
+        .iter()
+        .filter(|r| r.path != Path::new("/home/u/.cargo"))
+        .map(|r| r.id)
+        .collect();
+    assert!(!missing.is_empty());
+    let heading = format!("Default targets (1 present, {} absent)", missing.len());
+    installed(t, &Scope::Defaults, &roots, 30, &heading);
+    assert_eq!(t.app().data.as_ref().unwrap().not_present, missing);
+}
+
+fn switch_from_home_to_project(t: &mut Harness, fs: &MemFs, started: SystemTime) {
+    let home = res(t);
+    let opened = fs.opened().len();
+    let mut gate = fs.gate_resolve(PROJECT);
+    assert!(directory(t, PROJECT).contains(PROJECT));
+    confirm(t);
+    gate.entered.recv_timeout(WAIT).unwrap();
+
+    // The active scope and its totals stay together until the new scan installs.
+    let pending = t.render();
+    assert!(
+        pending.contains("Home directory") && pending.contains("Allocated 70 B"),
+        "{pending}"
+    );
+    assert!(Arc::ptr_eq(&home, &res(t)));
+    gate.release();
+    install_at(t, started);
+    let scope = Scope::Paths(vec![PROJECT.into()]);
+    installed(t, &scope, &[PROJECT.into()], PROJECT_SIZE, "Selected path");
+    assert_eq!(
+        &fs.opened()[opened..],
+        [PROJECT.as_bytes(), ARCHIVE.as_bytes()]
+    );
+    assert!(locate::find(&res(t), b"/work/neighbor").is_none());
+}
+
+fn filter_old_trees(t: &mut Harness) {
+    use sweep::report::{AgeFilter, AgeSource};
+
+    t.chars("2f100MiB");
+    t.key(KeyCode::Up);
+    t.key(KeyCode::Up);
+    t.chars("30d");
+    t.key(KeyCode::Right);
+    t.key(KeyCode::Enter);
+    assert!(t.settle());
+    let age = AgeFilter::parse(Some("30d"), None)
+        .unwrap()
+        .with_source(AgeSource::Tree);
+    assert_eq!(t.app().filter.min_size, 100 << 20);
+    assert_eq!(t.app().filter.age, age);
+}
+
+#[test]
+fn defaults_home_project_and_previous_paths_keep_filters_across_refresh() {
+    const EDIT: &str = "/work/project/archive/edited";
+    const DAY: i64 = 86_400_000_000_000;
+    let now = MEMFS_TIME_NS + 40 * DAY;
+    let started = UNIX_EPOCH + Duration::from_nanos(now as u64);
+
+    for platform in [Platform::Darwin, Platform::Linux] {
+        let fs = Arc::new(MemFs::new());
+        fs.file("/home/u/.cargo/tool", 30, 30)
+            .file("/home/u/other/data", 40, 40)
+            .file("/work/project/archive/data", PROJECT_SIZE, PROJECT_SIZE)
+            .file("/work/neighbor/private", 2 * PROJECT_SIZE, 2 * PROJECT_SIZE);
+        let mut cfg = config(&[]);
+        cfg.platform = platform;
+        cfg.request.scope = Scope::Defaults;
+        let driver = DriverEnv { platform, ..env() };
+        let resolved = default_targets(&driver);
+        let mut t = Harness::new(Engine::new(fs.clone(), 2), cfg, driver, 40, 10);
+        install_at(&mut t, started);
+        check_cargo_only_defaults(&mut t, &resolved);
+        assert_eq!(fs.opened(), [b"/home/u/.cargo".to_vec()]);
+
+        preview(&mut t, "j");
+        confirm(&mut t);
+        install_at(&mut t, started);
+        installed(
+            &mut t,
+            &Scope::Home(HOME.into()),
+            &[HOME.into()],
+            70,
+            "Home directory",
+        );
+
+        switch_from_home_to_project(&mut t, &fs, started);
+        filter_old_trees(&mut t);
+        assert_eq!(highlighted_path(&t), ARCHIVE);
+        let filter = t.app().filter.clone();
+        let old = res(&t);
+        t.chars("Fdata");
+        t.key(KeyCode::Enter);
+        assert!(t.settle());
+        assert_eq!(highlighted_path(&t), "/work/project/archive/data");
+
+        preview(&mut t, "");
+        confirm(&mut t);
+        install_at(&mut t, started);
+        check_cargo_only_defaults(&mut t, &resolved);
+        assert!(t.app().search.input.is_empty() && t.app().search.list.rows.is_none());
+        assert_eq!(t.app().filter, filter);
+
+        fs.file(EDIT, 1, 1).set_mtime(EDIT, now - DAY);
+        assert!(preview(&mut t, "jjj").contains(PROJECT));
+        confirm(&mut t);
+        install_at(&mut t, started);
+        let scope = Scope::Paths(vec![PROJECT.into()]);
+        installed(
+            &mut t,
+            &scope,
+            &[PROJECT.into()],
+            PROJECT_SIZE + 1,
+            "Selected path",
+        );
+        assert!(!Arc::ptr_eq(&old, &res(&t)));
+        t.chars("2");
+        assert_eq!(t.app().filter, filter);
+        assert_eq!(t.app().list_len(), 0, "the new edit makes this tree recent");
+
+        fs.set_mtime(EDIT, MEMFS_TIME_NS);
+        t.chars("r");
+        install_at(&mut t, started);
+        assert_eq!(highlighted_path(&t), ARCHIVE);
+
+        t.chars("R");
+        install_at(&mut t, started);
+        installed(
+            &mut t,
+            &Scope::Paths(vec![ARCHIVE.into()]),
+            &[ARCHIVE.into()],
+            PROJECT_SIZE + 1,
+            "Selected path",
+        );
+        t.chars("Fedited");
+        t.key(KeyCode::Enter);
+        assert!(t.settle());
+        assert_eq!(highlighted_path(&t), EDIT);
+        t.chars("q");
+        assert_eq!(t.app().exit, Some(0));
+    }
 }
 
 #[test]
@@ -73,16 +238,8 @@ fn projects_home_defaults_and_previous_paths_use_exact_native_roots() {
         let mut cfg = config(&[]);
         cfg.platform = platform;
         cfg.request.scope = paths.clone();
-        let mut driver = env();
-        driver.platform = platform;
-        let resolved = sweep::targets::resolve_observed(
-            platform,
-            HOME.into(),
-            &*driver.getenv,
-            &*driver.read_file,
-            None,
-            &|| false,
-        );
+        let driver = DriverEnv { platform, ..env() };
+        let resolved = default_targets(&driver);
         let defaults: Vec<_> = resolved.targets().iter().map(|r| r.path.clone()).collect();
         let mut t = Harness::new(Engine::new(fs.clone(), 2), cfg, driver, 100, 18);
         let mut offset = 0;
@@ -426,11 +583,16 @@ fn unusable_roots_keep_marks_and_an_incomplete_tree_installs_lower_bounds() {
         assert!(!fs.opened()[opened.len()..].contains(&b"/outside".to_vec()));
     }
 
-    preview(&mut t, "");
-    confirm(&mut t);
-    assert!(t.settle());
-    assert!(t.render().contains("No readable locations"));
-    assert!(Arc::ptr_eq(&old, &res(&t)));
+    // Neither the empty default set nor the missing Home can replace /r.
+    for choice in ["", "j"] {
+        preview(&mut t, choice);
+        confirm(&mut t);
+        assert!(t.settle());
+        assert!(t.render().contains("No readable locations"));
+        assert!(Arc::ptr_eq(&old, &res(&t)));
+        assert_eq!(t.app().selection.set, marks);
+    }
+
     t.chars("ry");
     assert!(t.settle());
     assert_eq!(res(&t).roots()[0].requested, Path::new("/r"));
@@ -480,7 +642,11 @@ fn cancelled_and_failed_switches_preserve_both_selections_until_a_new_snapshot_w
     let fs = review_fixture();
     fs.file("/home/u/other", 100, 100);
     let mut t = ready(&fs, &["/r"], 100, 18);
-    t.chars(" ");
+    t.chars(" /hidden");
+    t.key(KeyCode::Enter);
+    assert!(t.settle());
+    assert_eq!(t.app().list_len(), 0);
+    assert_eq!(t.app().selection.set.len(), 1);
     open_review(&mut t);
     t.chars("A/hidden");
     t.key(KeyCode::Enter);
@@ -493,6 +659,7 @@ fn cancelled_and_failed_switches_preserve_both_selections_until_a_new_snapshot_w
     t.chars("1");
     let original = t.app().data.clone().unwrap();
     let marks = t.app().selection.set.clone();
+    let opened = fs.opened();
     let frame = preview(&mut t, "j");
     assert!(frame.contains("1 mark") && frame.contains("2 Review selections"));
     assert!(frame.contains("[Cancel]"));
@@ -502,6 +669,9 @@ fn cancelled_and_failed_switches_preserve_both_selections_until_a_new_snapshot_w
     t.key(KeyCode::Enter);
     assert_eq!(t.app().generation, original.generation);
     assert!(!t.app().review.historical);
+    assert_eq!(t.app().selection.set, marks);
+    assert_eq!(t.app().review.selected(), 2);
+    assert_eq!(fs.opened(), opened);
     t.resize(100, 18);
     let mut gate = fs.gate(HOME);
     preview(&mut t, "j");
@@ -521,6 +691,7 @@ fn cancelled_and_failed_switches_preserve_both_selections_until_a_new_snapshot_w
     ctrl(&mut t, 'c');
     assert!(t.render().contains("original scan retained"));
     gate.release();
+    assert!(Arc::ptr_eq(&res(&t), &original.result));
     assert_eq!(t.app().request.scope, original.request.scope);
     assert_eq!(t.app().review.selected(), 2);
     assert_eq!(t.app().selection.set, marks);

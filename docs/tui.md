@@ -304,9 +304,12 @@ are unavailable until the change finishes. **Esc** while browsing or
 is readable, Sweep keeps the original scan, both selections and previous paths.
 Run live checks again before relying on Review observations.
 
-A successful change clears both selections and the Review plan, even
-when paths overlap. An empty directory is a valid result. An incomplete
-scan with readable entries shows lower bounds and [Diagnostics](#scan-diagnostics).
+A successful change clears both selections, the Review plan and its live
+observations, even when paths overlap. Explorer clears the local name
+query (`/`) and keeps the filters set with **f**. Press **c** there if
+the new location looks empty. Search starts over. An empty directory is
+a valid result. An incomplete scan with readable entries shows lower
+bounds and [Diagnostics](#scan-diagnostics).
 The chooser remembers one explicit path list in this session, in request
 order including duplicates. Leaving an explicit scope with **R** also
 saves it. Moving between Home and Default targets keeps the saved list.
@@ -1313,8 +1316,9 @@ The [tree time fixtures](../tests/support/tree_age.rs) compare dates,
 contributors and counts against text and JSON with the same scan start.
 Inspect the [40×10 Explorer](../tests/golden/tui-tree-40x10.txt),
 [Search](../tests/golden/tui-tree-search-40x10.txt),
-[age form](../tests/golden/tui-tree-form-40x10.txt) and
-[120×30 Details panel](../tests/golden/tui-tree-details-120x30.txt).
+[age form](../tests/golden/tui-tree-form-40x10.txt) and the Details panel
+at [120×14](../tests/golden/tui-tree-details-120x14.txt) and
+[120×30](../tests/golden/tui-tree-details-120x30.txt).
 
 [Scope fixtures](../tests/support/scope.rs) check the roots opened on
 both platform registries, totals, history, cancellation and stale events.

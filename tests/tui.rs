@@ -6,7 +6,7 @@
 //! Golden screens live in `tests/golden/tui-*.txt`; `UPDATE_GOLDEN=1`
 //! rewrites them (review the diff).
 
-use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+use ratatui::crossterm::event::{Event as TerminalEvent, KeyCode, KeyEvent, KeyModifiers};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -4929,12 +4929,9 @@ fn unavailable_home_keeps_explicit_and_highlighted_rescan_scope() {
 }
 
 // Regression for SCOPE.4. The event loop can process a driver event and
-// another key before it draws again. Use Runtime::next so the same input
-// filter as the terminal decides whether that key is still applicable.
-fn pending_scope_key(key: KeyCode, modifiers: KeyModifiers, editing: bool) -> Harness {
-    use ratatui::crossterm::event::{Event, KeyEvent};
-    use sweep::tui::Next;
-
+// queued input before it draws again. Use Runtime::next so the same input
+// filter as the terminal decides whether that event is still applicable.
+fn pending_scope_input(event: TerminalEvent, editing: bool) -> Harness {
     let fs = fixture();
     fs.file("/home/u/new-file", 7, 7);
     let mut t = ready(&fs, &["/r"], 80, 18);
@@ -4959,28 +4956,61 @@ fn pending_scope_key(key: KeyCode, modifiers: KeyModifiers, editing: bool) -> Ha
     }
 
     // Queue input for the visible screen. Choose the legal event order
-    // Finished -> key -> draw by holding the input back for one turn.
+    // Finished -> input -> draw by holding the input back for one turn.
     let (tx, rx) = crossbeam_channel::bounded(1);
-    tx.send(Event::Key(KeyEvent::new(key, modifiers))).unwrap();
+    tx.send(event).unwrap();
     gate.release();
     assert!(t.pump_until(WAIT, |a| a.phase == Phase::Browsing));
     assert_eq!(t.app().request.scope, Scope::Home("/home/u".into()));
     assert!(t.app().selection.set.is_empty());
+    assert!(
+        queued_input(&mut t, &rx).is_none(),
+        "input crossed the scope change"
+    );
+    t
+}
+
+fn queued_input(t: &mut Harness, rx: &crossbeam_channel::Receiver<TerminalEvent>) -> Option<Msg> {
+    use sweep::tui::Next;
 
     let signals = crossbeam_channel::never();
     let deadline = std::time::Instant::now() + WAIT;
 
-    while !rx.is_empty() {
+    loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         assert!(!remaining.is_zero(), "queued input timed out");
-        match t.rt.next(&rx, &signals, Some(remaining)) {
+
+        match t.rt.next(rx, &signals, Some(remaining)) {
+            Next::Msg(msg) if rx.is_empty() => return Some(msg),
             Next::Msg(msg) => t.rt.handle(msg),
-            Next::Timeout if rx.is_empty() => break, // stale key discarded
+            Next::Timeout if rx.is_empty() => return None,
             _ => panic!("queued input was never consumed"),
         }
     }
+}
 
-    t
+fn pending_scope_key(key: KeyCode, modifiers: KeyModifiers, editing: bool) -> Harness {
+    pending_scope_input(TerminalEvent::Key(KeyEvent::new(key, modifiers)), editing)
+}
+
+#[test]
+fn scope_frame_paste_is_discarded_before_the_new_result_is_visible() {
+    let paste = TerminalEvent::Paste("new-file".into());
+    let mut t = pending_scope_input(paste.clone(), true);
+    assert!(t.app().search.input.is_empty());
+    assert!(t.render().contains("new-file"));
+
+    // After the replacement is visible the same paste must reach Search.
+    t.chars("F");
+    assert!(t.render().contains("Search names:"));
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    tx.send(paste).unwrap();
+    let msg = queued_input(&mut t, &rx).unwrap();
+    t.send(msg);
+    assert_eq!(t.app().search.input, "new-file");
+    t.key(KeyCode::Enter);
+    assert!(t.settle());
+    assert_eq!(highlighted_path(&t), "/home/u/new-file");
 }
 
 #[test]

@@ -31,6 +31,14 @@ sweep scan . --depth 1
 sweep explore .
 ```
 
+Press **1** to see the scanned locations and any gaps. **O** previews a
+different scope without restarting. In Explorer, **f** combines size and
+age filters. **Entry** uses a folder's own date. **Tree** uses the latest
+modification seen on it or a scanned descendant. Press **s** to cycle to
+**Tree modified**, then **I** and ↓ to find the contributing path in
+Details. A modification time cannot establish last use or whether to delete
+something.
+
 To remove this package run `cargo uninstall sweep-disk`.
 
 The supported product is the `sweep` CLI. Its Rust library is an

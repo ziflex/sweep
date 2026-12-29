@@ -137,6 +137,20 @@ fn wait_for_scope_redraw(pty: &mut Pty) {
     }
 }
 
+fn resize_explorer(pty: &Pty, child: &Child, cols: u16, rows: u16) {
+    tcsetwinsize(
+        &pty.slave,
+        Winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )
+    .unwrap();
+    kill_process(Pid::from_child(child), Signal::WINCH).unwrap();
+}
+
 #[test]
 fn age_fields_survive_resize_and_scope_changes_reset_search() {
     let (_dir, home) = home();
@@ -146,11 +160,8 @@ fn age_fields_survive_resize_and_scope_changes_reset_search() {
         .unwrap();
     let mut pty = Pty::open(100, 18);
     let before = tcgetattr(&pty.slave).unwrap();
-    let child = sweep(&home)
-        .args(["explore", "proj", "--older-than", "30d"])
-        .stdin(pty.stdio())
-        .stdout(pty.stdio())
-        .stderr(pty.stdio())
+    let child = child_command("entry-age", &pty, pty.stdio())
+        .current_dir(&home)
         .spawn()
         .unwrap();
     pty.wait_screen(100, 18, |s| {
@@ -160,17 +171,7 @@ fn age_fields_survive_resize_and_scope_changes_reset_search() {
     pty.wait_screen(100, 18, |s| {
         s.contains("Newer than:") && s.contains("Enter apply")
     });
-    tcsetwinsize(
-        &pty.slave,
-        Winsize {
-            ws_row: 10,
-            ws_col: 40,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        },
-    )
-    .unwrap();
-    kill_process(Pid::from_child(&child), Signal::WINCH).unwrap();
+    resize_explorer(&pty, &child, 40, 10);
     pty.wait_screen(40, 10, |s| s.contains("9/9") && s.contains("Esc discard"));
     pty.send(b"\x1b[200~1w\x1b[201~\r");
     pty.wait_screen(40, 10, |s| {
@@ -195,6 +196,31 @@ fn age_fields_survive_resize_and_scope_changes_reset_search() {
     pty.wait_screen(40, 10, |s| {
         s.contains("Type to search") && !s.contains("Age >")
     });
+
+    // Return to the project, switch to Tree age, then change the only
+    // matching file. The next scan must rebuild the evidence.
+    pty.send(b"Ojjj\r");
+    pty.wait_screen(40, 10, |s| s.contains("1. proj") && s.contains("[Scan]"));
+    wait_for_scope_redraw(&mut pty);
+    pty.send(b"\r");
+    pty.wait_screen(40, 10, |s| s.contains("Age >30d") && s.contains("big.bin"));
+    wait_for_scope_redraw(&mut pty);
+    pty.send(b"f\x1b[A\x1b[A\x1b[C\r");
+    pty.wait_screen(40, 10, |s| {
+        s.contains("Tree Age >30d") && s.contains("big.bin")
+    });
+    File::open(home.join("proj/big.bin"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(3_000_000_000))
+        .unwrap();
+    pty.send(b"r");
+    pty.wait_screen(40, 10, |s| {
+        s.contains("Tree Age >30d") && s.contains("hidden by filters") && !s.contains("big.bin")
+    });
+    pty.send(b"Fbig.bin\r");
+    pty.wait_screen(40, 10, |s| {
+        s.contains("proj/big.bin") && !s.contains("Age >")
+    });
     pty.send(b"q");
     assert_eq!(wait_exit(child).code(), Some(0));
     pty.drain();
@@ -218,20 +244,8 @@ fn tree_and_entry_age_switch_on_a_terminal_without_changing_the_sort() {
 
     let mut pty = Pty::open(100, 24);
     let before = tcgetattr(&pty.slave).unwrap();
-    let child = sweep(&home)
-        .args([
-            "explore",
-            "proj",
-            "--age-source",
-            "tree",
-            "--newer-than",
-            "7d",
-            "--sort",
-            "tree-modified",
-        ])
-        .stdin(pty.stdio())
-        .stdout(pty.stdio())
-        .stderr(pty.stdio())
+    let child = child_command("tree-age", &pty, pty.stdio())
+        .current_dir(&home)
         .spawn()
         .unwrap();
 
@@ -252,6 +266,33 @@ fn tree_and_entry_age_switch_on_a_terminal_without_changing_the_sort() {
     });
     pty.send(b"f\x1b[A\x1b[C\r");
     pty.wait_screen(100, 24, tree);
+
+    resize_explorer(&pty, &child, 120, 14);
+    pty.wait_screen(120, 14, |s| {
+        tree(s) && s.lines().nth(13).is_some_and(|row| row.contains("q quit"))
+    });
+    pty.send(b"I");
+    pty.wait_screen(120, 14, |s| {
+        s.contains("Esc back to list") && s.contains("proj/src")
+    });
+    pty.send(b"\x1b[B");
+    pty.wait_screen(120, 14, |s| s.contains("↑1 ↓") && s.contains("src/"));
+    resize_explorer(&pty, &child, 119, 14);
+    pty.wait_screen(119, 14, |s| {
+        s.contains("Details") && s.contains("Esc close")
+    });
+    resize_explorer(&pty, &child, 120, 14);
+    pty.wait_screen(120, 14, |s| {
+        s.contains("Esc back to list") && s.contains("↑1 ↓")
+    });
+    pty.send(b"G");
+    pty.wait_screen(120, 14, |s| {
+        s.contains("Time coverage") && s.contains("whether to delete")
+    });
+    pty.send(b"\x1b");
+    pty.wait_screen(120, 14, |s| {
+        s.contains("Details") && !s.contains("Esc back to list")
+    });
     pty.send(b"q");
     assert_eq!(wait_exit(child).code(), Some(0));
     pty.drain();
@@ -268,20 +309,6 @@ fn scope_preview_resizes_cancels_and_returns_to_both_projects() {
         .spawn()
         .unwrap();
 
-    let resize = |pty: &Pty, cols, rows| {
-        tcsetwinsize(
-            &pty.slave,
-            Winsize {
-                ws_row: rows,
-                ws_col: cols,
-                ws_xpixel: 0,
-                ws_ypixel: 0,
-            },
-        )
-        .unwrap();
-        kill_process(Pid::from_child(&child), Signal::WINCH).unwrap();
-    };
-
     pty.wait_screen(100, 18, |s| {
         s.contains("Selected paths (2)") && s.contains("O Change scope")
     });
@@ -289,7 +316,7 @@ fn scope_preview_resizes_cancels_and_returns_to_both_projects() {
     pty.wait_screen(100, 18, |s| {
         s.contains("Preview · Home") && s.contains("[Cancel]")
     });
-    resize(&pty, 40, 10);
+    resize_explorer(&pty, &child, 40, 10);
     pty.wait_screen(40, 10, |s| {
         s.lines().nth(9).is_some_and(|row| row.contains("Esc back"))
             && s.contains("Clears 1 mark")
@@ -315,7 +342,7 @@ fn scope_preview_resizes_cancels_and_returns_to_both_projects() {
     pty.wait_screen(40, 10, |s| {
         s.contains("1. proj") && s.contains("2. Library")
     });
-    resize(&pty, 100, 18);
+    resize_explorer(&pty, &child, 100, 18);
     pty.wait_screen(100, 18, |s| {
         s.contains("Active · Home directory")
             && s.contains("[Scan]")
@@ -696,6 +723,7 @@ fn broom_uses_inline_png_only_on_direct_supported_terminals() {
         ("iTerm.app", "mono", None, 80, None),
         ("iTerm.app", "midnight", None, 63, None),
         ("unknown", "midnight", None, 80, None),
+        ("unknown", "paper", None, 80, None),
     ] {
         let mut pty = Pty::open(width, 24);
         let before = tcgetattr(&pty.slave).unwrap();
@@ -731,6 +759,14 @@ fn broom_uses_inline_png_only_on_direct_supported_terminals() {
             let data = images.lines().nth(index).unwrap();
             let image = broom_command(program, id, extra == swapped, data);
             check_inline_brooms(&mut pty, &image, theme);
+        } else if program == "unknown" {
+            assert!(contains(&pty.seen, "▄█".as_bytes()), "missing scan broom");
+            pty.send(b"?");
+            pty.wait_screen(width, 24, |s| {
+                s.contains("quit (close dialogs first)") && s.contains("▄█")
+            });
+            pty.send(b"\x1b");
+            pty.wait_screen(width, 24, |s| s.contains("big.bin") && !s.contains("▄█"));
         }
 
         pty.send(b"q");
@@ -1481,7 +1517,7 @@ fn child() {
 
     if matches!(
         case.as_str(),
-        "resize" | "resize-review" | "broom" | "scope"
+        "resize" | "resize-review" | "broom" | "scope" | "entry-age" | "tree-age"
     ) {
         use std::os::unix::process::CommandExt;
 
@@ -1490,6 +1526,17 @@ fn child() {
 
         if case == "scope" {
             explorer.arg("Library");
+        } else if case == "entry-age" {
+            explorer.args(["--older-than", "30d"]);
+        } else if case == "tree-age" {
+            explorer.args([
+                "--age-source",
+                "tree",
+                "--newer-than",
+                "7d",
+                "--sort",
+                "tree-modified",
+            ]);
         } else if case == "resize-review" {
             explorer.args(["--exclude", "review-gap"]);
         } else if case == "broom" {

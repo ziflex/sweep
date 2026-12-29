@@ -1,5 +1,17 @@
 Sweep for macOS on Apple silicon and for Linux on x86-64 and arm64, built from commit @REVISION@.
 
+### What's new
+
+- **See what Sweep scanned.** Overview names the locations and shows gaps separately. A complete scan of default targets can still cover just part of a disk.
+- **Change locations without restarting.** Press `O` to preview Home, a directory, default targets or your previous paths. Switching successfully clears ordinary marks and Cargo Review selections.
+- **Find large, old items.** Keep size order and press `f` in Explorer to combine a minimum size with an age filter. In reports, try `sweep files . --older-than 30d --min-size 100MiB`.
+- **Check inside old folders.** Entry uses a folder's own date. Tree uses the latest modification observed on it or a scanned descendant. Press `s` until the sort is **Tree modified**, then `I` and ↓ to find the contributing path. Gaps can hide newer changes. A date cannot tell you when something was last used or whether to delete it.
+- **Check skipped folders.** During a confirmed manual Sweep, a folder with changed timestamps can be skipped if its identity and surroundings still verify. Other confirmed removals can continue. Check the report for partial results.
+- **Scan and Help** show sharper broom artwork on supported terminals, with a block drawing as a fallback.
+- **Installation** is available through the [Homebrew tap and Cargo](https://github.com/@REPOSITORY@/blob/@REVISION@/README.md#install). Check `sweep version` as these channels update separately.
+
+### Downloads
+
 | Your computer | Archive | Tested on |
 |---|---|---|
 | Mac with Apple silicon | `@MACOS@` | @MACOS_TESTED@ |

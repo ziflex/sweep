@@ -1341,6 +1341,21 @@ fn scope_switch_waits_for_a_successful_mandatory_refresh() {
     assert!(t.settle());
     assert_eq!(t.app().request.scope, Scope::Home("/home/test".into()));
     assert_eq!(t.app().result().unwrap().totals().allocated, 17);
+    assert!(t.app().selection.set.is_empty());
+    assert!(t.app().sweep.binding.is_none() && t.app().sweep.prepared.is_none());
+    t.render();
+    t.chars("W");
+    assert_eq!(t.app().sweep.page, Page::Closed);
+    t.chars("Ffresh");
+    t.key(KeyCode::Enter);
+    assert!(t.settle());
+    assert_eq!(t.app().highlighted(), Some(node(&t, "/home/test/fresh")));
+    fs.modify("/home/test/fresh", 23);
+    t.chars("r");
+    assert!(t.settle());
+    assert_eq!(t.app().result().unwrap().totals().allocated, 23);
+    t.chars("q");
+    assert_eq!(t.app().exit, Some(0));
     assert_eq!(calls.load(Ordering::SeqCst), 3);
 }
 
@@ -1482,6 +1497,8 @@ fn tree_times_are_read_free_and_wait_for_a_fresh_projection() {
         t.key(KeyCode::Esc);
         t.chars("c2c");
         assert!(t.settle());
+        let listing = t.app().explorer.listing.as_ref().unwrap();
+        assert!(listing.rows.contains(&node(&t, "/r/build")));
         assert_eq!(t.app().selection.set, selected.set);
         assert_eq!(t.app().selection.local, selected.local);
         assert_eq!(t.app().selection.totals, selected.totals);
@@ -1508,6 +1525,9 @@ fn tree_times_are_read_free_and_wait_for_a_fresh_projection() {
         assert!(t.app().tree_time(root).is_none());
         assert!(t.app().explorer.listing.is_none());
         assert!(t.render().contains("Tree modified pending refresh"));
+        t.chars("O");
+        assert_eq!(t.app().mode, Mode::Normal);
+        assert!(t.app().switching.is_none() && t.app().refreshing());
         t.chars("5f7d");
         t.key(KeyCode::Right);
         t.key(KeyCode::Enter);

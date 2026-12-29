@@ -10,6 +10,8 @@ const TODAY: i64 = START - DAY;
 const ARCHIVE: &str = "/Downloads/archive";
 const RECENT: &str = "/Downloads/archive/notes/today.txt";
 const ALBUM: &str = "/Downloads/album";
+const ISO: &str = "/Downloads/archive.iso";
+const GAP: &str = "/Downloads/archive-gap";
 
 fn archive(gap: bool) -> Arc<MemFs> {
     let fs = Arc::new(MemFs::new());
@@ -100,6 +102,149 @@ fn report_for(scan: &ScanResult, age: AgeFilter, top: usize) -> report::ScanRepo
         },
         &Meta::new("test", at(DAY as u64)),
     )
+}
+
+// Only the top-level names contain "archive". Search and a depth-one
+// scan should expose the same rows as Explorer.
+fn check_archive_rows(t: &Harness, age: AgeFilter, expected: &[&str], partial: usize) {
+    let scan = res(t);
+    assert_eq!(t.app().filter.age, age);
+    assert_eq!(t.app().search.age, age);
+    assert_eq!(t.app().search.min_size, 100 * MIB);
+    assert_eq!(t.app().filter.min_size, 100 * MIB);
+    assert_eq!(t.app().sort.key, SortKey::Size);
+    assert_eq!(t.app().search.sort.key, SortKey::Size);
+    let listing = explorer(t);
+    let search = search_rows(t);
+    assert_eq!(paths(t, &listing.rows), expected);
+    assert_eq!(paths(t, &search.rows), expected);
+    assert_eq!((listing.unknown_mtime, listing.partial_mtime), (1, partial));
+    assert_eq!((search.unknown_mtime, search.partial_mtime), (1, partial));
+
+    let report = report_for(&scan, age, 0);
+    assert_eq!(report.schema_version, 1);
+    assert!(report.totals.lower_bound);
+    assert_eq!(report.totals.allocated_bytes, scan.totals().allocated);
+    let root = report.roots[0].entry.as_ref().unwrap();
+    let rows: Vec<_> = root.children.iter().map(|row| row.path).collect();
+    assert_eq!(rows, expected);
+    let counts = &report.presentation;
+    assert_eq!(counts.partial_tree_mtime, partial);
+    assert_eq!(
+        counts.unknown_tree_mtime,
+        usize::from(age.source() == AgeSource::Tree)
+    );
+    assert_eq!(
+        counts.unknown_mtime,
+        usize::from(age.source() == AgeSource::Entry)
+    );
+}
+
+fn check_old_files(scan: &ScanResult) {
+    let options = Options {
+        age: AgeFilter::parse(Some("30d"), None).unwrap(),
+        min_size: 100 * MIB,
+        ..Default::default()
+    };
+    let files = report::build_files(scan, options, &Meta::new("test", at(0)));
+    let doc = serde_json::to_value(files).unwrap();
+    assert_eq!(doc["schema_version"], 1);
+    assert_eq!(doc["matched"]["count"], 1);
+    assert_eq!(doc["files"][0]["path"], ISO);
+    assert_eq!(doc["files"][0]["modified_at"], "2025-12-31T12:00:00Z");
+    assert!(doc["files"][0].get("tree_modified").is_none());
+    assert_eq!(doc["presentation"]["unknown_mtime"], 1);
+    assert!(doc["presentation"].get("age_source").is_none());
+}
+
+fn inspect_old_folder(t: &mut Harness) {
+    // Compare both dates while the Entry filter still shows the folder.
+    t.chars("s");
+    assert_eq!(t.app().sort.key, SortKey::Name);
+    t.chars("ss");
+    assert!(t.settle());
+    assert_eq!(t.app().sort.key, SortKey::TreeModified);
+    assert_eq!(t.app().filter.age.source(), AgeSource::Entry);
+    assert_eq!(highlighted_path(t), ARCHIVE);
+    t.chars("I");
+    t.key(KeyCode::Down);
+    assert_eq!(t.app().details_scroll, 1);
+    assert_eq!(highlighted_path(t), ARCHIVE);
+    assert_eq!(details_field(t, node(t, ARCHIVE), "Contributor"), RECENT);
+    t.key(KeyCode::Esc);
+    t.chars("sss");
+    assert!(t.settle());
+    assert_eq!(t.app().sort.key, SortKey::Size);
+}
+
+#[test]
+fn strict_entry_and_tree_bounds_agree_on_a_marked_folder_with_a_recent_edit() {
+    let older = AgeFilter::parse(Some("7d"), None).unwrap();
+
+    for platform in [Platform::Darwin, Platform::Linux] {
+        let fs = archive(true);
+        fs.file(ISO, 100 * MIB, 100 * MIB)
+            .set_mtime(ISO, START - 31 * DAY)
+            .file("/Downloads/archive-cutoff", 140 * MIB, 140 * MIB)
+            .set_mtime("/Downloads/archive-cutoff", START - 7 * DAY)
+            .file("/Downloads/archive-unknown", 160 * MIB, 160 * MIB)
+            .set_mtime("/Downloads/archive-unknown", 0)
+            .file("/Downloads/archive-gap/data", 150 * MIB, 150 * MIB)
+            .mkdir_all("/Downloads/archive-gap/private")
+            .fail_open("/Downloads/archive-gap/private", libc::EACCES)
+            .set_mtime(GAP, OLD)
+            .set_mtime("/Downloads/archive-gap/data", OLD)
+            .set_mtime("/Downloads/archive-gap/private", OLD);
+        let mut t = setup(&fs, platform, older);
+        let scan = res(&t);
+        let opened = fs.opened();
+        check_old_files(&scan);
+        assert_eq!(highlighted_path(&t), ARCHIVE);
+        inspect_old_folder(&mut t);
+        t.chars(" ");
+        t.chars("F>100MiB archive");
+        t.key(KeyCode::Enter);
+        t.chars("f7d");
+        t.key(KeyCode::Enter);
+        assert!(t.settle());
+        let marks = t.app().selection.clone();
+        assert_eq!(marks.set, [node(&t, ARCHIVE)].into());
+        check_archive_rows(&t, older, &[ARCHIVE, GAP, ISO], 0);
+
+        set_tree(&mut t);
+        t.chars("2");
+        set_tree(&mut t);
+        check_archive_rows(&t, older.with_source(AgeSource::Tree), &[ISO], 1);
+        assert_eq!(t.app().selection.set, marks.set);
+        assert_eq!(t.app().selection.totals, marks.totals);
+
+        for view in [View::Explorer, View::Search] {
+            if view == View::Explorer {
+                open_filter_field(&mut t, 7);
+            } else {
+                t.chars("5f");
+            }
+
+            ctrl(&mut t, 'u');
+            t.key(KeyCode::Tab);
+            t.chars("7d");
+            t.key(KeyCode::Enter);
+            assert!(t.settle());
+        }
+
+        check_archive_rows(&t, newer().with_source(AgeSource::Tree), &[ARCHIVE], 1);
+        assert_eq!(highlighted_path(&t), ARCHIVE);
+        assert!(t.app().is_selected(node(&t, ARCHIVE)));
+        assert_eq!(t.app().selection.totals, marks.totals);
+        assert_eq!(details_field(&t, node(&t, ARCHIVE), "Contributor"), RECENT);
+        assert!(
+            t.render()
+                .lines()
+                .any(|line| line.starts_with('*') && line.contains(ARCHIVE))
+        );
+        assert!(Arc::ptr_eq(&scan, &res(&t)));
+        assert_eq!(fs.opened(), opened);
+    }
 }
 
 fn check_tree_report(scan: &ScanResult, gap: bool) {
@@ -450,8 +595,18 @@ fn narrow_and_wide_tree_details_keep_the_full_explanation_reachable() {
             assert_eq!(last, t.render());
             assert_eq!(t.app().highlighted(), Some(id));
 
-            if view == View::Explorer && width == 120 && height == 30 {
-                golden("tree-details-120x30", &last);
+            if view == View::Explorer && width == 120 {
+                if height == 14 {
+                    t.key(KeyCode::PageUp);
+                    let evidence = t.render();
+                    assert!(
+                        evidence.contains("Contributor") && evidence.contains("today.txt"),
+                        "{evidence}"
+                    );
+                    golden("tree-details-120x14", &evidence);
+                } else {
+                    golden("tree-details-120x30", &last);
+                }
             }
         }
     }
