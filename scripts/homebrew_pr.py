@@ -378,12 +378,12 @@ def propose(repo, tag, proof, attested):
     source = rev(repo, "HEAD")
     public = int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"])
     trigger = os.environ["GITHUB_EVENT_NAME"], os.environ["GITHUB_SHA"]
-    verifier = Verifier()
+    verifier = Verifier(live_attempt=public, trigger=trigger)
     release = published(tag)
     require(release.proof(source) == proof, "release or formula changed since validation")
     qualified_source(repo, release, source)
     verifier.verified_downloads(release, attested)
-    validation = verifier.verify(release, source, public, trigger=trigger)
+    validation = verifier.verify(release, source, public)
     report(validation.summary(f"Triggering validation for {tag}"))
     # Retry a moving base only. After every write, query the remote before
     # deciding whether to continue, even if GitHub lost the response.

@@ -925,14 +925,18 @@ available even if validation or PR creation fails.
    This includes the tag gate, transfer selection, macOS ASan and draft
    simulation. Each job's outcome and interval must match throughout.
    For a package, the platform, proof and install interval must match too.
-   A package can run after a failed sanitizer, but simulation needs the
-   successful sanitizer result. A gap, ambiguous time, contradictory order
-   or missing original blocks the proposal. The summary and PR link each
+   Earlier attempts must have finished. At the original build, transfer
+   selection precedes macOS ASan, which finishes before packaging. A package
+   can run after a failed sanitizer in that attempt. A copied sanitizer
+   success must trace back to its own execution even if the sanitizer ran
+   again before simulation. A gap, ambiguous time, contradictory order or
+   missing original blocks the proposal. The summary and PR link each
    native execution and the distinct Ubuntu public verification.
 
 3. **Propose in that same job.** Only the [proposal code](../scripts/homebrew_pr.py)
    writes. It requires a successful **Verify public assets** step for the
-   proof in this Homebrew attempt. The job itself can still be running.
+   proof in this Homebrew attempt. The current writer must still be running.
+   A completed job can serve as evidence for an existing signed proposal.
    If GitHub still shows that exact step in progress, the proposal briefly
    rechecks its status. Missing, failed or conflicting evidence stops it.
    It compares the qualification tooling with the tag, verifies ancestry

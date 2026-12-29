@@ -116,6 +116,7 @@ def release_run(run, count, value):
 
 def public_run(run, event, version, revision, proof, attempt):
     info = workflow_run(run, attempt, event, version, revision, proof)[attempt]
+    info.update(status="in_progress", conclusion=None)
     job = info["jobs"][-1]
     step = info["jobs"][0]["steps"][0]
     step["name"] = "Verify public assets " + proof
@@ -425,8 +426,9 @@ class Pipeline(Remote):
                 self.propose()
             head = rev(self.remote, "refs/heads/" + PREFIX + version)
             self.deny.clear()
-            self.public_runs["9000"][1]["jobs"][0].update(
-                status="completed", conclusion="failure", completed_at=timestamp(1, 135))
+            failed = self.public_runs["9000"][1]
+            failed.update(status="completed", conclusion="failure")
+            failed["jobs"][0].update(status="completed", conclusion="failure", completed_at=timestamp(1, 135))
             for attempt in (2, 3):
                 self.propose(public="9000", public_attempt=attempt)
             writes = self.writes.copy()
@@ -771,6 +773,29 @@ class Evidence(Remote):
                        lambda jobs: jobs[6].update(completed_at=timestamp(1, 140))):
             self.refuse(change)
 
+    def check_retried_packages(self, attempt, retry, cases):
+        """Exercise the same adverse histories before any write and during trusted PR review."""
+        for scenario, mutate in cases.items():
+            def broken(records):
+                retry(records)
+                mutate(records)
+
+            with self.subTest(phase="propose", scenario=scenario):
+                self.refuse_attempt(attempt, broken, "native validation")
+
+        self.propose(attempt=attempt, change=retry)
+        self.assertEqual(self.pulls[1]["body"].count(f"reused from attempt {attempt - 1}"), 3)
+        self.assertEqual(self.check(), "only=true\n")
+        run = str(self.attested["0.9.0"][0][0])
+        before = self.writes.copy()
+        for scenario, mutate in cases.items():
+            history = deepcopy(self.runs[run])
+            mutate(history)
+            with self.subTest(phase="review", scenario=scenario), patch.dict(self.runs, {run: history}), \
+                    self.assertRaisesRegex(Failure, "native validation"):
+                self.check()
+        self.assertEqual(self.writes, before)
+
     def test_carried_package_after_failed_asan_and_successful_retry(self):
         def retry(records):
             fresh = deepcopy(records[2]["jobs"][5])
@@ -781,9 +806,37 @@ class Evidence(Remote):
                 job.update(conclusion="skipped", steps=[])
             records[1].update(conclusion="failure")
 
-        self.propose(attempt=2, change=retry)
-        self.assertEqual(self.pulls[1]["body"].count("reused from attempt 1"), 3)
-        self.assertEqual(self.check(), "only=true\n")
+        self.check_retried_packages(2, retry, {
+            "before transfer": lambda r: r[1]["jobs"][5].update(started_at=timestamp(1, 3)),
+            "before run": lambda r: r[1]["jobs"][5].update(started_at=timestamp(0)),
+            "after package": lambda r: r[1]["jobs"][5].update(completed_at=timestamp(1, 61)),
+            "earlier attempt running": lambda r: r[1].update(status="in_progress", conclusion=None),
+            "earlier attempt queued": lambda r: r[1].update(status="queued", conclusion=None),
+            "missing conclusion": lambda r: r[1].update(conclusion=None),
+        })
+
+    def test_fresh_final_asan_cannot_hide_a_copied_success_at_package_execution(self):
+        def retry(records):
+            # The package execution in 2 used the sanitizer from 1. A new
+            # sanitizer in 3 feeds simulation alongside all three packages.
+            self.carry(records, 2)
+            fresh = deepcopy(records[3]["jobs"][5])
+            self.carry(records, 3, *TARGETS)
+            records[3]["jobs"][5] = fresh
+            for n in (1, 2):
+                records[n].update(conclusion="failure")
+                for job in records[n]["jobs"][-2:]:
+                    job.update(conclusion="skipped", steps=[])
+            self.job(records[1]["jobs"], MACOS).update(conclusion="failure")
+            records[2]["jobs"][-2].update(conclusion="failure")
+
+        self.check_retried_packages(3, retry, {
+            "missing original": lambda r: r[1]["jobs"].pop(5),
+            "failed original": lambda r: r[1]["jobs"][5].update(conclusion="failure"),
+            "changed interval": lambda r: r[1]["jobs"][5].update(started_at=timestamp(1, 16)),
+            "copied failure": lambda r: r[2]["jobs"][5].update(conclusion="failure"),
+            "overlap": lambda r: r[2]["jobs"][5].update(completed_at=timestamp(2, 1)),
+        })
 
     def test_four_unassigned_mac_jobs_never_count_as_installs(self):
         # Model the early runner cancellations as consecutive attempts.
@@ -929,6 +982,50 @@ class Evidence(Remote):
         with patch.object(evidence.time, "sleep") as waited, self.assertRaises(Failure):
             self.check()
         waited.assert_not_called()
+
+    def test_completed_public_jobs_are_evidence_only_for_recovery(self):
+        with self.assertRaisesRegex(Failure, "incomplete live"):
+            evidence.Verifier(live_attempt=(9000, 1))
+        with self.assertRaisesRegex(Failure, "only the live proposal"):
+            evidence.Verifier().verified_downloads(self.releases["v0.9.0"], "[[1, 1]]")
+
+        def finish(info):
+            info.update(status="completed", conclusion=outcome)
+            info["jobs"][0].update(status="completed", conclusion=outcome, completed_at=timestamp(1, 130))
+
+        for outcome in ("success", "failure", "cancelled", "timed_out"):
+            with self.subTest(outcome=outcome), self.assertRaisesRegex(Failure, "invalid public"):
+                self.propose(change_public=finish)
+        self.assertFalse(self.writes)
+
+        self.propose(public="9010")
+        before = self.writes.copy()
+        for outcome in ("success", "failure", "cancelled", "timed_out"):
+            finish(self.public_runs["9010"][1])
+            with self.subTest(history=outcome):
+                self.assertEqual(self.check(), "only=true\n")
+        self.assertEqual(self.writes, before)
+
+    def test_live_job_must_remain_active_during_status_refresh_and_branch_check(self):
+        def delay(info):
+            info["jobs"][0]["steps"][0].update(status="in_progress", conclusion=None, completed_at=None)
+
+        def cancel(info):
+            info.update(status="completed", conclusion="cancelled")
+            job = info["jobs"][0]
+            job.update(status="completed", conclusion="cancelled", completed_at=timestamp(1, 130))
+            job["steps"][0].update(status="completed", conclusion="success", completed_at=timestamp(1, 110))
+
+        with patch.object(evidence.time, "sleep", side_effect=lambda _: cancel(self.public_runs["9000"][1])), \
+                self.assertRaisesRegex(Failure, "invalid public"):
+            self.propose(change_public=delay)
+        self.assertFalse(self.writes)
+
+        self.before["git/refs"] = lambda: cancel(self.public_runs["9001"][1])
+        with self.assertRaisesRegex(Failure, "invalid public"):
+            self.propose()
+        self.assertEqual(self.writes, ["git/trees", "git/commits", "git/refs"])
+        self.assertFalse(self.pulls)
 
     def test_pending_step_must_finish_in_the_same_job_within_the_bound(self):
         def delay(info):

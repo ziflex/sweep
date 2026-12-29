@@ -25,10 +25,16 @@ UPLOAD = "Verify the three packages again and create one draft of the attested b
 PUBLIC = "Verify public assets "
 MAX_CARRY_OVERS = 50
 PUBLIC_DELAYS = (0, 1, 2, 4)
+PUBLIC_OUTCOMES = ("success", "failure", "cancelled", "timed_out")
+RELEASE_OUTCOMES = (*PUBLIC_OUTCOMES, "action_required", "neutral")
+
+
+def transfer_job(version):
+    return f"qualify / Package transfer for refs/tags/v{version}"
 
 
 def prerequisites(version):
-    return ("tag", f"qualify / Package transfer for refs/tags/v{version}", ASAN, SIMULATION)
+    return ("tag", transfer_job(version), ASAN, SIMULATION)
 
 
 def timestamp(value):
@@ -150,13 +156,27 @@ def check_order(attempt, gates, packages):
                 "install after simulation")
 
 
-def after_asan(attempt, start):
+def package_sanitizer(attempt, version, start):
     # Package jobs collect results even after a failed ASan. The successful
     # sanitizer may be a retry, so check this edge where the package ran.
+    transfer = attempt.job(transfer_job(version))
     asan = attempt.job(ASAN)
-    require(asan["status"] == "completed" and asan["conclusion"] in ("success", "failure", "timed_out")
-            and timestamp(asan["started_at"]) <= timestamp(asan["completed_at"]) <= start,
+    begin, end = timestamp(asan["started_at"]), timestamp(asan["completed_at"])
+    require(passed(transfer) and timestamp(transfer["completed_at"]) <= begin <= end <= start,
+            "inconsistent transfer, macOS ASan and package order")
+    require(passed(asan) or (asan["status"] == "completed" and begin >= attempt.started
+                             and asan["conclusion"] in ("failure", "timed_out")),
             "package did not follow macOS ASan")
+    return begin, end
+
+
+def copied_success(first, current, times):
+    if times[0] >= current.started:
+        return False
+    require(times[-1] < current.started, "job overlaps the attempt boundary")
+    require(current.number > 1, "job predates the first attempt")
+    require(first.number - current.number < MAX_CARRY_OVERS, "attempt history limit reached")
+    return True
 
 
 def trace_installs(release, first, *, legacy_proof=None):
@@ -186,6 +206,10 @@ def trace_installs(release, first, *, legacy_proof=None):
                 previous = read_attempt(release, workflow, first.run, number)
                 require(previous.identity == first.identity and previous.started < current.started,
                         "inconsistent attempt history")
+                if gates:
+                    require(previous.workflow["status"] == "completed"
+                            and previous.workflow["conclusion"] in RELEASE_OUTCOMES,
+                            "unfinished prior Release attempt")
                 current = previous
             platforms = set()
             for job in current.jobs:
@@ -202,15 +226,15 @@ def trace_installs(release, first, *, legacy_proof=None):
                 job = current.job(name)
                 times = execution_times(job, step, expected.get(target))
                 require(copied is None or times == copied, "execution times changed between attempts")
-                start, end = times[0], times[-1]
-                if start < current.started:
-                    require(end < current.started, "job overlaps the attempt boundary")
-                    require(number > 1, "job predates the first attempt")
-                    require(first.number - number < MAX_CARRY_OVERS, "attempt history limit reached")
+                if copied_success(first, current, times):
                     carried[name] = times
                 elif target:
-                    if not legacy_proof:
-                        after_asan(current, start)
+                    if gates:
+                        # A later sanitizer rerun can hide a different,
+                        # copied success used by the original package.
+                        sanitizer = package_sanitizer(current, release.version, times[0])
+                        if copied_success(first, current, sanitizer):
+                            carried[ASAN] = sanitizer
                     url = f"{WEB}/actions/runs/{first.run}/job/{job['id']}"
                     origin = "fresh in" if number == first.number else "reused from"
                     links[target] = f"[Passed]({url}) · {origin} attempt {number}"
@@ -259,6 +283,16 @@ def public_job(release, source, public, trigger):
         require(trigger is None or attempt.identity[:2] == trigger, "unexpected Homebrew trigger")
         require(len(attempt.jobs) == 1, "expected a single Ubuntu verification job")
         job = attempt.job(PROPOSAL)
+        # A historical failed write may have left a valid signed branch.
+        # A job claiming to be the current writer must still be running.
+        running = (attempt.workflow["status"] == "in_progress" and attempt.workflow["conclusion"] is None
+                   and job["status"] == "in_progress" and job["conclusion"] is None
+                   and job["completed_at"] is None)
+        if not running:
+            require(trigger is None and attempt.workflow["status"] == "completed"
+                    and attempt.workflow["conclusion"] in PUBLIC_OUTCOMES
+                    and job["status"] == "completed" and job["conclusion"] in PUBLIC_OUTCOMES,
+                    "invalid public verification job")
         step = matching_step(job, PUBLIC, expected)
         start = timestamp(step["started_at"])
         require(attempt.started <= timestamp(job["started_at"]) <= start,
@@ -268,17 +302,10 @@ def public_job(release, source, public, trigger):
         if passed(step):
             done = timestamp(step["completed_at"])
             require(start <= done, "public verification times")
-            # The later write may still be running or have failed after a
-            # signed branch was created. Only the verification must pass.
-            if job["status"] == "completed":
-                require(job["conclusion"] in ("success", "failure", "cancelled", "timed_out")
-                        and done <= timestamp(job["completed_at"]), "invalid completed public job")
-            else:
-                require(job["status"] == "in_progress" and job["conclusion"] is None
-                        and job["completed_at"] is None, "invalid public verification job")
+            if not running:
+                require(done <= timestamp(job["completed_at"]), "public verification after job")
             return job["id"]
-        require(trigger is not None and job["status"] == "in_progress" and job["conclusion"] is None
-                and job["completed_at"] is None and step["status"] == "in_progress"
+        require(trigger is not None and step["status"] == "in_progress"
                 and step["conclusion"] is None and step["completed_at"] is None,
                 "public verification did not succeed")
         pending = identity
@@ -320,11 +347,17 @@ class Validation:
 class Verifier:
     """Reuse verified downloads only within one invocation, by the complete public identity."""
 
-    def __init__(self):
+    def __init__(self, *, live_attempt=None, trigger=None):
+        require((live_attempt is None) == (trigger is None), "incomplete live Homebrew identity")
+        self.live_attempt = live_attempt
+        self.trigger = trigger
         self.attested = {}
 
-    def verify(self, release, source, public, *, trigger=None, pinned=None):
+    def verify(self, release, source, public, *, pinned=None):
         try:
+            # Re-reading a brand-new branch does not turn its current
+            # writer into a historical recovery attempt.
+            trigger = self.trigger if public == self.live_attempt else None
             job = public_job(release, source, public, trigger)
             if release not in self.attested:
                 self.attested[release] = brew.public_checks(release)
@@ -344,6 +377,7 @@ class Verifier:
 
     def verified_downloads(self, release, output):
         """Only for the proposal, from the preceding verification step in this job."""
+        require(self.live_attempt is not None, "only the live proposal can use verification output")
         try:
             found = json.loads(output)
             require(isinstance(found, list) and 0 < len(found) <= 30
