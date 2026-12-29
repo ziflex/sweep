@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import json
 import subprocess
+import time
 
 from homebrew_formula import check_name, install_proof
 import release_archive as archive
@@ -13,13 +14,21 @@ from release_homebrew import MAIN, RELEASE_WORKFLOW, REPO, WEB
 
 WORKFLOW = ".github/workflows/homebrew.yml"
 PACKAGE = "qualify / Release packages / "
+ASAN = "qualify / AddressSanitizer (macOS, platform + scanner)"
 SIMULATION = "qualify / Release draft rehearsal (simulated GitHub)"
+DRAFT = "draft"
+PROPOSAL = "propose"
 TEST = "Test Homebrew "
 RECEIPT = "Confirm draft "
 ATTEST = "Attest the three archives and SHA256SUMS"
 UPLOAD = "Verify the three packages again and create one draft of the attested bytes"
 PUBLIC = "Verify public assets "
 MAX_CARRY_OVERS = 50
+PUBLIC_DELAYS = (0, 1, 2, 4)
+
+
+def prerequisites(version):
+    return ("tag", f"qualify / Package transfer for refs/tags/v{version}", ASAN, SIMULATION)
 
 
 def timestamp(value):
@@ -91,12 +100,18 @@ def passed(result):
     return result["status"] == "completed" and result["conclusion"] == "success"
 
 
-def required_step(job, prefix, expected):
+def matching_step(job, prefix, expected):
     require(isinstance(job["steps"], list), "missing job steps")
     tests = [step for step in job["steps"] if step["name"].startswith(prefix)]
-    require(len(tests) == 1 and tests[0]["name"] == expected and passed(tests[0]),
-            f"expected one successful {prefix.strip()} step for these bytes")
+    require(len(tests) == 1 and tests[0]["name"] == expected,
+            f"expected one {prefix.strip()} step for these bytes")
     return tests[0]
+
+
+def required_step(job, prefix, expected):
+    step = matching_step(job, prefix, expected)
+    require(passed(step), f"expected a successful {prefix.strip()} step for these bytes")
+    return step
 
 
 def package_step(release, target):
@@ -107,69 +122,101 @@ def package_step(release, target):
 
 
 def execution_times(job, prefix, expected):
-    """A copy retains both intervals, even though GitHub gives it a new ID."""
+    """Copies retain the job interval and, for native checks, the step interval."""
     require(passed(job), "missing successful job")
-    test = required_step(job, prefix, expected)
     start, end = timestamp(job["started_at"]), timestamp(job["completed_at"])
+    if expected is None:
+        require(start <= end, "inconsistent job times")
+        return start, end
+    test = required_step(job, prefix, expected)
     tested, done = timestamp(test["started_at"]), timestamp(test["completed_at"])
     require(start <= tested < done <= end, "inconsistent job and test times")
     return start, tested, done, end
 
 
-def trace_installs(release, first, *, legacy_proof=None):
-    """Trace each copied success through every intervening attempt in its run.
+def check_order(attempt, gates, packages):
+    """Check the actual inputs of the successful simulation and draft."""
+    tag, transfer, asan, simulation = (attempt.job(name) for name in gates)
+    require(timestamp(tag["completed_at"]) <= timestamp(transfer["started_at"])
+            and timestamp(transfer["completed_at"]) <= timestamp(asan["started_at"])
+            and timestamp(asan["completed_at"]) <= timestamp(simulation["started_at"])
+            and timestamp(simulation["completed_at"]) <= timestamp(attempt.job(DRAFT)["started_at"]),
+            "inconsistent Release prerequisite order")
+    for name in packages:
+        package = attempt.job(name)
+        require(timestamp(transfer["completed_at"]) <= timestamp(package["started_at"]),
+                "package predates transfer selection")
+        require(timestamp(package["completed_at"]) <= timestamp(simulation["started_at"]),
+                "install after simulation")
 
-    The old matrix is replayed only as historical evidence. A package proof
-    can never be obtained from a validation job or from another run.
+
+def after_asan(attempt, start):
+    # Package jobs collect results even after a failed ASan. The successful
+    # sanitizer may be a retry, so check this edge where the package ran.
+    asan = attempt.job(ASAN)
+    require(asan["status"] == "completed" and asan["conclusion"] in ("success", "failure", "timed_out")
+            and timestamp(asan["started_at"]) <= timestamp(asan["completed_at"]) <= start,
+            "package did not follow macOS ASan")
+
+
+def trace_installs(release, first, *, legacy_proof=None):
+    """Trace every required success through each intervening attempt in its run.
+
+    Only the historical replay accepts a validation matrix. A Release needs
+    both the native package steps and the jobs that gated its draft.
     """
     if legacy_proof:
+        gates = ()
         workflow, prefix, step = WORKFLOW, "validate", "Test formula "
         names = {f"validate ({t.triple})": t for t in TARGETS}
         expected = {t: f"{step}{t.triple} {legacy_proof}" for t in TARGETS}
     else:
+        gates = prerequisites(release.version)
         workflow, prefix, step = RELEASE_WORKFLOW, PACKAGE, TEST
         names = {PACKAGE + t.triple: t for t in TARGETS}
         expected = {t: package_step(release, t) for t in TARGETS}
-    pending = dict.fromkeys(TARGETS)
+    pending = dict.fromkeys((*names, *gates))
     links, seen_ids = {}, set()
     number = first.number
+    current = first
     while pending:
-        affected = ", ".join(target.triple for target in pending)
+        affected = ", ".join(pending)
         try:
-            if number == first.number:
-                current = first
-            else:
+            if number != first.number:
                 previous = read_attempt(release, workflow, first.run, number)
                 require(previous.identity == first.identity and previous.started < current.started,
                         "inconsistent attempt history")
                 current = previous
-            jobs = {}
+            platforms = set()
             for job in current.jobs:
                 require(job["id"] not in seen_ids, "reused job ID")
                 seen_ids.add(job["id"])
                 if job["name"].startswith(prefix):
-                    target = names.get(job["name"])
-                    require(target and target not in jobs, "unexpected or duplicate platform")
-                    jobs[target] = job
+                    require(job["name"] in names and job["name"] not in platforms,
+                            "unexpected or duplicate platform")
+                    platforms.add(job["name"])
             carried = {}
-            for target, copied in pending.items():
-                affected = target.triple
-                require(target in jobs, "missing platform")
-                job = jobs[target]
-                times = execution_times(job, step, expected[target])
+            for name, copied in pending.items():
+                target = names.get(name)
+                affected = target.triple if target else name
+                job = current.job(name)
+                times = execution_times(job, step, expected.get(target))
                 require(copied is None or times == copied, "execution times changed between attempts")
-                start, _, _, end = times
-                if not legacy_proof:
-                    require(end <= timestamp(first.job(SIMULATION)["started_at"]), "install after simulation")
+                start, end = times[0], times[-1]
                 if start < current.started:
                     require(end < current.started, "job overlaps the attempt boundary")
                     require(number > 1, "job predates the first attempt")
                     require(first.number - number < MAX_CARRY_OVERS, "attempt history limit reached")
-                    carried[target] = times
-                else:
+                    carried[name] = times
+                elif target:
+                    if not legacy_proof:
+                        after_asan(current, start)
                     url = f"{WEB}/actions/runs/{first.run}/job/{job['id']}"
                     origin = "fresh in" if number == first.number else "reused from"
                     links[target] = f"[Passed]({url}) · {origin} attempt {number}"
+            if number == first.number and gates:
+                affected = "Release dependencies"
+                check_order(first, gates, names)
             pending = carried
             number -= 1
         except (Failure, KeyError, TypeError, ValueError, AttributeError, OSError,
@@ -185,18 +232,11 @@ def release_attempt(release, invocations):
     matches = []
     for run, number in invocations:
         attempt = read_attempt(release, RELEASE_WORKFLOW, run, number)
-        draft = attempt.job("draft")
+        draft = attempt.job(DRAFT)
         if not passed(attempt.workflow) or not passed(draft):
             continue
         start = timestamp(draft["started_at"])
         require(start >= attempt.started, "draft copied from another attempt")
-        # A skipped prerequisite can coexist with an overall green run.
-        # Only the upgrade matrix may be absent on a stable tag.
-        for name in ("tag", f"qualify / Package transfer for refs/tags/v{release.version}",
-                     "qualify / AddressSanitizer (macOS, platform + scanner)", SIMULATION):
-            job = attempt.job(name)
-            require(passed(job) and timestamp(job["started_at"]) <= timestamp(job["completed_at"]) <= start,
-                    f"missing successful Release prerequisite {name}")
         for prefix, expected in ((ATTEST, ATTEST), (UPLOAD, UPLOAD), (RECEIPT, RECEIPT + release.receipt)):
             step = required_step(draft, prefix, expected)
             require(start <= timestamp(step["started_at"]) <= timestamp(step["completed_at"])
@@ -209,20 +249,40 @@ def release_attempt(release, invocations):
 
 
 def public_job(release, source, public, trigger):
-    """The verification step must have succeeded. The later write may still be running or have failed."""
-    attempt = read_attempt(release, WORKFLOW, *public)
-    require(trigger is None or attempt.identity[:2] == trigger, "unexpected Homebrew trigger")
-    require(len(attempt.jobs) == 1, "expected a single Ubuntu verification job")
-    job = attempt.job("propose")
-    step = required_step(job, PUBLIC, PUBLIC + release.proof(source))
-    require(attempt.started <= timestamp(job["started_at"]) <= timestamp(step["started_at"])
-            <= timestamp(step["completed_at"]), "public verification from another attempt")
-    if job["status"] == "completed":
-        require(timestamp(step["completed_at"]) <= timestamp(job["completed_at"]),
-                "public verification after job")
-    else:
-        require(job["status"] == "in_progress", "invalid public verification job")
-    return job["id"]
+    """Only an exact, pending step in the live proposal can need a status refresh."""
+    expected = PUBLIC + release.proof(source)
+    pending = None
+    for delay in PUBLIC_DELAYS:
+        if delay:
+            time.sleep(delay)
+        attempt = read_attempt(release, WORKFLOW, *public)
+        require(trigger is None or attempt.identity[:2] == trigger, "unexpected Homebrew trigger")
+        require(len(attempt.jobs) == 1, "expected a single Ubuntu verification job")
+        job = attempt.job(PROPOSAL)
+        step = matching_step(job, PUBLIC, expected)
+        start = timestamp(step["started_at"])
+        require(attempt.started <= timestamp(job["started_at"]) <= start,
+                "public verification from another attempt")
+        identity = (attempt.identity, attempt.started, job["id"], job["started_at"], start)
+        require(pending is None or pending == identity, "public verification changed during lookup")
+        if passed(step):
+            done = timestamp(step["completed_at"])
+            require(start <= done, "public verification times")
+            # The later write may still be running or have failed after a
+            # signed branch was created. Only the verification must pass.
+            if job["status"] == "completed":
+                require(job["conclusion"] in ("success", "failure", "cancelled", "timed_out")
+                        and done <= timestamp(job["completed_at"]), "invalid completed public job")
+            else:
+                require(job["status"] == "in_progress" and job["conclusion"] is None
+                        and job["completed_at"] is None, "invalid public verification job")
+            return job["id"]
+        require(trigger is not None and job["status"] == "in_progress" and job["conclusion"] is None
+                and job["completed_at"] is None and step["status"] == "in_progress"
+                and step["conclusion"] is None and step["completed_at"] is None,
+                "public verification did not succeed")
+        pending = identity
+    raise Failure("public verification still pending in GitHub history, retry the Ubuntu job")
 
 
 @dataclass(frozen=True)

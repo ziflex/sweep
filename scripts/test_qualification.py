@@ -10,6 +10,7 @@ import unittest
 
 import yaml
 
+import homebrew_evidence as evidence
 import release_gate as gate
 from release_archive import TARGETS
 
@@ -126,6 +127,34 @@ class Routing(unittest.TestCase):
                              for leg in job["strategy"]["matrix"]["include"])
         self.assertCountEqual([ci["qualify"]["name"] + " / " + name for name in rehearsal],
                               gate.REHEARSAL)
+
+    def test_publication_history_names_match_the_workflows(self):
+        # Actions uses the job ID when no display name is given. Called
+        # workflows add their caller's name at each nesting level.
+        def label(jobs, key):
+            return jobs[key].get("name", key)
+
+        prefix = label(release, "qualify") + " / "
+        gates = (label(release, "tag"),
+                 prefix + label(qualify, "transfer").replace("${{ github.ref }}", TAG),
+                 prefix + label(qualify, "asan"), prefix + label(qualify, "draft"))
+        self.assertEqual(gates, evidence.prerequisites("1.2.3"))
+        package_prefix = prefix + label(qualify, "package") + " / "
+        names = [package_prefix + package["name"].replace("${{ matrix.target }}", leg["target"])
+                 for leg in package["strategy"]["matrix"]["include"]]
+        self.assertCountEqual(names, [evidence.PACKAGE + target for target in TRIPLES])
+        record, = [step for step in package["steps"] if step.get("id") == "record"]
+        self.assertEqual(record["name"], "${{ steps.build.outputs.check }}")
+        self.assertEqual(label(release, "draft"), evidence.DRAFT)
+        attest, upload, receipt = release["draft"]["steps"][-3:]
+        self.assertIn("actions/attest-build-provenance@", attest["uses"])
+        self.assertEqual(attest["name"], evidence.ATTEST)
+        self.assertEqual(upload["id"], "upload")
+        self.assertEqual(upload["name"], evidence.UPLOAD)
+        self.assertEqual(receipt["name"], evidence.RECEIPT + "${{ steps.upload.outputs.receipt }}")
+        self.assertEqual(label(HOMEBREW["jobs"], "propose"), evidence.PROPOSAL)
+        public, = [s for s in HOMEBREW["jobs"]["propose"]["steps"] if s.get("id") == "public"]
+        self.assertEqual(public["name"], evidence.PUBLIC + "${{ steps.release.outputs.proof }}")
 
     def test_no_bypass_to_the_writer(self):
         self.assertEqual(release["tag"]["if"], "${{ !github.event.deleted }}")
