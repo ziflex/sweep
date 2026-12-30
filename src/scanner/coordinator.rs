@@ -2,7 +2,7 @@
 
 use super::pool::{Job, JobKind, Msg, ScanShared};
 use super::{CancelToken, Phase, Progress, ScanError, ScanOptions, Stall};
-use crate::platform::{ErrClass, FileId, FsError, Kind, Meta, Resolved, SysOp};
+use crate::platform::{ErrClass, FileId, FsError, Kind, Meta, PipeEvidence, Resolved, SysOp};
 use crate::storage::{
     AllocId, ChildSpec, Issue, IssueOp, NodeId, RootRecord, RootStatus, ScanBuilder, ScanInfo,
     ScanResult, State,
@@ -92,6 +92,7 @@ struct RootState {
     requested: PathBuf,
     answered: bool,
     resolved: Option<Resolved>,
+    pipe: PipeEvidence,
     error: Option<FsError>,
     ancestors: Vec<super::pool::Ancestor>,
     parent_mount: Option<u64>,
@@ -165,6 +166,8 @@ pub(crate) struct Coordinator<'a> {
     b: ScanBuilder,
     roots: Vec<RootState>,
     roots_pending: usize,
+    /// Requested names by parent, independent of traversal and coverage.
+    root_names: HashMap<FileId, HashMap<Box<[u8]>, usize>>,
     /// Unbound nested directory roots, by directory identity.
     nested_dirs: HashMap<FileId, usize>,
     /// Unbound nested non-directory roots: parent directory identity →
@@ -231,6 +234,7 @@ impl<'a> Coordinator<'a> {
                 requested: r.clone(),
                 answered: false,
                 resolved: None,
+                pipe: PipeEvidence::None,
                 error: None,
                 ancestors: Vec::new(),
                 parent_mount: None,
@@ -250,6 +254,7 @@ impl<'a> Coordinator<'a> {
             b: ScanBuilder::new(),
             roots_pending: roots.len(),
             roots,
+            root_names: HashMap::new(),
             nested_dirs: HashMap::new(),
             nested_files: HashMap::new(),
             visited: HashMap::new(),
@@ -439,8 +444,8 @@ impl<'a> Coordinator<'a> {
             Msg::Root {
                 idx,
                 result,
+                evidence,
                 ancestors,
-                parent_mount,
                 parent_mode,
             } => {
                 self.resolving.remove(&idx);
@@ -449,12 +454,17 @@ impl<'a> Coordinator<'a> {
                     return Ok(());
                 }
                 r.answered = true;
+                self.b.displaced.extend(evidence.displaced);
+
                 match result {
-                    Ok(res) => r.resolved = Some(res),
+                    Ok(root) => {
+                        r.resolved = Some(root);
+                        r.pipe = evidence.pipe;
+                    }
                     Err(e) => r.error = Some(e),
                 }
                 r.ancestors = ancestors;
-                r.parent_mount = parent_mount;
+                r.parent_mount = evidence.parent_mount;
                 r.parent_mode = parent_mode;
                 self.roots_pending -= 1;
                 if self.roots_pending == 0 {
@@ -472,12 +482,45 @@ impl<'a> Coordinator<'a> {
         }
     }
 
+    // Even a directory and a non-directory can be conflicting observations
+    // of the same name. The normal duplicate key deliberately separates them.
+    fn index_root_names(&mut self) {
+        if self.roots.len() < 2 {
+            return;
+        }
+
+        for i in 0..self.roots.len() {
+            let Some(root) = &self.roots[i].resolved else {
+                continue;
+            };
+            let (Some(parent), Some(name)) = (root.parent, &root.name) else {
+                continue;
+            };
+            let names = self.root_names.entry(parent).or_default();
+
+            if let Some(&first) = names.get(name.as_slice()) {
+                let prior = &self.roots[first];
+
+                if let Some(original) = &prior.resolved {
+                    let pipe = prior
+                        .pipe
+                        .reconcile(&original.meta, self.roots[i].pipe, &root.meta);
+                    self.roots[first].pipe = pipe;
+                    self.roots[i].pipe = pipe;
+                }
+            } else {
+                names.insert(name.clone().into_boxed_slice(), i);
+            }
+        }
+    }
+
     /// Duplicate roots are decided by namespace-entry identity
     /// ([`EntryKey`]), nesting by the directory identities of ancestors.
     /// Neither depends on the spelling of a path, so case-insensitive names,
     /// Unicode normalisation variants and firmlink aliases are recognised,
     /// while distinct hard links stay distinct roots.
     fn classify_roots(&mut self) -> Result<(), ScanError> {
+        self.index_root_names();
         let mut primary: HashMap<EntryKey, usize> = HashMap::new();
         for idx in 0..self.roots.len() {
             let Some(res) = &self.roots[idx].resolved else {
@@ -544,6 +587,8 @@ impl<'a> Coordinator<'a> {
         let id = self
             .b
             .add_tree(res.path.as_os_str().as_encoded_bytes(), &m, state)?;
+        self.b.record_pipe(id, self.roots[idx].pipe);
+
         // A tree root has no arena parent. Retain only a complete, consistent
         // chain from resolution, never fill gaps with a later observation.
         let parents = &self.roots[idx].ancestors;
@@ -572,10 +617,17 @@ impl<'a> Coordinator<'a> {
         }
         if m.kind == Kind::Dir {
             self.visited.insert(m.id(), id);
-            self.frontier.push(Pending {
-                node: id,
-                root_dev: m.dev,
-            });
+
+            // A directly requested directory can become a pipe before its
+            // covering listing. Do not schedule an open on that stale name.
+            if self.roots[idx].pipe == PipeEvidence::Unverified {
+                self.directory_error(id, FsError::identity_changed());
+            } else {
+                self.frontier.push(Pending {
+                    node: id,
+                    root_dev: m.dev,
+                });
+            }
         }
         if m.kind == Kind::Symlink {
             let issue = Issue {
@@ -647,6 +699,19 @@ impl<'a> Coordinator<'a> {
         Ok(true)
     }
 
+    fn directory_error(&mut self, node: NodeId, err: FsError) {
+        self.b.set_state(node, State::Unreadable);
+        self.b.add_issue(
+            node,
+            Issue {
+                op: IssueOp::Readdir,
+                err,
+                warning: false,
+            },
+        );
+        self.errors += 1;
+    }
+
     /// Commits one directory listing and admits its subdirectories, as one
     /// single-threaded step.
     fn commit_dir(
@@ -663,24 +728,44 @@ impl<'a> Coordinator<'a> {
         };
         self.dirs_read += 1;
         if !opened {
-            let err = error.unwrap_or_else(super::pool::internal_error);
-            self.b.set_state(node, State::Unreadable);
-            self.b.add_issue(
-                node,
-                Issue {
-                    op: IssueOp::Readdir,
-                    err,
-                    warning: false,
-                },
-            );
-            self.errors += 1;
+            self.directory_error(node, error.unwrap_or_else(super::pool::internal_error));
             return Ok(());
         }
 
         if let Some(mount) = mount {
             self.b.directory_mounts.push((node, mount));
         }
+
+        if !listing.displaced.is_empty() {
+            self.b
+                .displaced
+                .extend(std::mem::take(&mut listing.displaced));
+        }
+
         listing.sort_by_name();
+
+        // A skipped row still observes the name. Check it even if we will
+        // later seed the requested root separately or the type has changed.
+        let requested = if self.root_names.is_empty() {
+            None
+        } else {
+            self.root_names.remove(&self.b.file_id(node))
+        };
+
+        if let Some(names) = &requested {
+            for (name, &idx) in names {
+                let root = &mut self.roots[idx];
+
+                if let Some(res) = &root.resolved {
+                    root.pipe = listing.reconcile_root(name, &res.meta, root.pipe, error.is_none());
+
+                    if let Some(id) = root.node {
+                        self.b.record_pipe(id, root.pipe);
+                    }
+                }
+            }
+        }
+
         let need_path = self.opts.exclude.needs_path();
         if need_path {
             self.path_buf.clear();
@@ -798,6 +883,19 @@ impl<'a> Coordinator<'a> {
                 self.b.add_issue(id, issue);
             }
             if e.error.is_none() {
+                self.b.record_pipe(id, e.pipe);
+
+                // A matching excluded row will be seeded as its own
+                // tree. Count the name only once in the private check.
+                if d.state == State::Excluded
+                    && e.pipe == PipeEvidence::Fifo
+                    && requested
+                        .as_ref()
+                        .is_some_and(|names| names.contains_key(listing.name(e)))
+                {
+                    self.b.pipe_placeholders.insert(id);
+                }
+
                 match d.state {
                     State::NotScanned => {
                         self.visited.insert(e.meta.id(), id);
@@ -838,18 +936,7 @@ impl<'a> Coordinator<'a> {
         self.entries += self.decisions.len() as u64;
 
         match error {
-            Some(err) => {
-                self.b.set_state(node, State::Unreadable);
-                self.b.add_issue(
-                    node,
-                    Issue {
-                        op: IssueOp::Readdir,
-                        err,
-                        warning: false,
-                    },
-                );
-                self.errors += 1;
-            }
+            Some(err) => self.directory_error(node, err),
             None => self.b.set_state(node, State::Scanned),
         }
         Ok(())
@@ -955,7 +1042,7 @@ impl<'a> Coordinator<'a> {
 
         let Coordinator {
             roots,
-            b,
+            mut b,
             opts,
             workers,
             start,
@@ -985,6 +1072,12 @@ impl<'a> Coordinator<'a> {
                     }),
                 }
             } else if let Some(res) = &r.resolved {
+                // A covered or duplicate root may now point to a different
+                // allocation. Its original observation still constrains peers.
+                if r.pipe == PipeEvidence::Unverified && res.meta.kind != Kind::Dir {
+                    b.displaced.insert((res.meta.id(), res.meta.btime));
+                }
+
                 let (status, node) = match r.dup_of {
                     Some(p) => (RootStatus::Duplicate, roots[p].node),
                     None => match (r.status, r.node) {

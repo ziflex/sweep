@@ -185,6 +185,53 @@ fn rich_fs() -> MemFs {
 }
 
 #[test]
+fn fifo_roots_and_links_remain_other_across_worker_counts() {
+    let roots = ["/data", "/data/a/channel", "/data/a/channel", "/direct"];
+
+    let scan = |workers| {
+        let fs = MemFs::new();
+        fs.mkdir_all("/data/a")
+            .fifo("/data/a/channel")
+            .link("/data/a/channel", "/data/b/input.c")
+            .file("/data/fifo", 8, 512)
+            .fifo("/direct");
+
+        run(fs, &roots, workers)
+    };
+
+    let reference = scan(1);
+    let records = reference.roots();
+    let channel = reference.node(find(&reference, "/data/a/channel"));
+    assert_eq!(records[1].status, RootStatus::Covered);
+    assert_eq!(records[2].status, RootStatus::Duplicate);
+    assert_eq!(records[1].node, Some(channel.id()));
+    assert_eq!(records[2].node, records[1].node);
+    assert_eq!(channel.kind(), Kind::Other);
+    assert_eq!(channel.link_group().unwrap().paths, 2);
+    assert_eq!(
+        channel.object_id(),
+        reference
+            .node(find(&reference, "/data/b/input.c"))
+            .object_id()
+    );
+    assert_eq!(
+        reference.node(find(&reference, "/direct")).kind(),
+        Kind::Other
+    );
+    assert_eq!(
+        reference.node(find(&reference, "/data/fifo")).kind(),
+        Kind::File
+    );
+    assert_eq!(reference.totals().others, 2);
+    assert_eq!(reference.totals().files, 1);
+    assert_eq!(reference.totals().errors, 0);
+
+    for workers in [2, 8] {
+        assert_eq!(dump(&reference), dump(&scan(workers)));
+    }
+}
+
+#[test]
 fn deterministic_across_worker_counts() {
     let mut o = opts(&["/data"]);
     o.exclude = Exclude::new(&["node_modules"]).unwrap();

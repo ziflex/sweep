@@ -1,0 +1,24 @@
+ PERMANENT DELETION · NO UNDO
+ 7 entries · 1 root · 2 named pipes
+ Pause builds and file syncing first. A stop won't undo earlier deletions.
+ Sweep may skip changed folders or denied items and delete other entries.
+ Removing pipe names can disrupt jobs.
+ Snapshot · 17 B logical · 1.0 KB allocated per path
+ Space released is unknown.
+ Selected roots · includes hidden items
+ directory + contents  /r/out
+ Current contents · deletion order
+ named pipe  /r/out/a/channel
+ /r/out/a/log
+ /r/out/a
+ named pipe  /r/out/b/input.c
+ /r/out/b
+ /r/out/fifo
+ /r/out
+
+
+
+
+
+ [ Cancel ]    Delete                                                                         1 / 12
+ ↑↓ scroll · ←→ choose · Enter select · Esc cancel

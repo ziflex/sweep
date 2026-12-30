@@ -9,13 +9,13 @@ pub(crate) use temporary::fixture_temp;
 use super::{
     attributes::{self, LookupError},
     live::mount_status,
-    meta_from_stat,
+    meta_from_stat, pipe_from_stat,
 };
 use crate::execute::{
     Attempt, Backend, BindingCheck, CheckSource, Error, InspectionFailure, Observation, Protection,
     Request, Step, check, component, parent_id, permission_denied, same_entry,
 };
-use crate::platform::Meta;
+use crate::platform::{Meta, PipeEvidence};
 use crate::scanner::CancelToken;
 use crate::storage::{AllocId, DarwinTemp, Node, NodeId, ScanResult};
 use rustix::fd::{AsRawFd, OwnedFd};
@@ -55,9 +55,10 @@ fn directory(path: &Path) -> Result<OwnedFd, Error> {
 fn stat(fd: &OwnedFd) -> Result<Meta, Error> {
     fs::fstat(fd).map(|s| meta_from_stat(&s)).map_err(io)
 }
-fn entry(fd: &OwnedFd, name: &CStr) -> Result<Meta, Error> {
+
+fn entry(fd: &OwnedFd, name: &CStr) -> Result<(Meta, PipeEvidence), Error> {
     fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW)
-        .map(|s| meta_from_stat(&s))
+        .map(|s| (meta_from_stat(&s), pipe_from_stat(&s)))
         .map_err(io)
 }
 
@@ -165,8 +166,28 @@ fn checked_directory(
     Ok((fd, current))
 }
 
-// Look up the stored spelling without enumerating siblings. Epoch entries
-// also need fresh returned attributes corroborated by no-follow stat.
+// On APFS a named ATTR_CMN_NAME lookup on a FIFO with hard links can
+// return a different link's name. Require the actual byte spelling and
+// inode in the held parent, then stat that exact name as usual.
+fn pipe_link(
+    fd: &OwnedFd,
+    name: &CStr,
+    ino: u64,
+    checkpoint: impl Fn() -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut dir = fs::Dir::read_from(fd).map_err(io)?;
+
+    loop {
+        checkpoint()?;
+        let e = dir.read().ok_or(Error::Changed)?.map_err(io)?;
+
+        if e.file_name() == name {
+            return (e.ino() == ino).then_some(()).ok_or(Error::Changed);
+        }
+    }
+}
+
+// Epoch entries need fresh returned attributes corroborated by no-follow stat.
 fn checked_entry(
     fd: &OwnedFd,
     name: &CStr,
@@ -175,23 +196,34 @@ fn checked_entry(
     checkpoint: impl Fn() -> Result<(), Error>,
 ) -> Result<Meta, Error> {
     checkpoint()?;
-    let attrs =
-        attributes::named(fd, name, n.epoch_birth().then_some(n.kind())).map_err(|e| match e {
+
+    let attrs = if n.pipe() == PipeEvidence::Fifo && n.nlink() > 1 {
+        pipe_link(fd, name, n.file_id().ino, &checkpoint)?;
+        None
+    } else {
+        let epoch = n.epoch_birth().then_some(n.kind());
+        let m = attributes::named(fd, name, epoch).map_err(|e| match e {
             LookupError::Io(errno) => Error::Io(errno),
             LookupError::Changed => Error::Changed,
             LookupError::Boundary => Error::Boundary,
             LookupError::Missing if n.epoch_birth() => Error::UnverifiedEpoch,
             LookupError::Missing => Error::Incomplete,
         })?;
+
+        epoch.map(|_| m)
+    };
+
     checkpoint()?;
-    let m = entry(fd, name)?;
+    let (m, pipe) = entry(fd, name)?;
+
     if m.dev != device {
         return Err(Error::Boundary);
     }
     if n.kind() != m.kind
+        || n.pipe() != pipe
         || n.object_id() != Some(object(m))
         || n.mode() != m.mode
-        || (n.epoch_birth() && !attributes::matches_epoch(attrs, m))
+        || attrs.is_some_and(|a| !attributes::matches_epoch(a, m))
     {
         return Err(Error::Changed);
     }
@@ -455,8 +487,10 @@ impl Native {
         }
         check(cancel)?;
         *source = CheckSource::Entry;
-        let last = entry(&fd, &name)?;
+        let (last, pipe) = entry(&fd, &name)?;
+
         if object(last) != object(m)
+            || pipe != n.pipe()
             || last.kind != m.kind
             || stamp(last, vol) != stamp(m, vol)
             || last.nlink != m.nlink
@@ -484,6 +518,7 @@ impl Native {
             name,
             parent: parent.to_owned(),
             meta: last,
+            pipe,
             expected,
             parent_key,
             volume: vol,
@@ -633,7 +668,7 @@ impl Native {
                 &CancelToken::new(),
             )?;
 
-            if !same_entry(fresh.meta, b.meta) {
+            if fresh.pipe != b.pipe || !same_entry(fresh.meta, b.meta) {
                 return Err(Error::Changed);
             }
 
@@ -755,19 +790,20 @@ struct Binding {
     name: CString,
     parent: PathBuf,
     meta: Meta,
+    pipe: PipeEvidence,
     expected: AllocId,
     parent_key: DirectoryKey,
     volume: [i32; 2],
 }
 
 fn observe(b: &Binding, n: Node<'_>) -> Observation {
-    let m = match entry(&b.fd, &b.name) {
+    let (m, pipe) = match entry(&b.fd, &b.name) {
         Err(Error::Io(libc::ENOENT)) => return Observation::Absent,
         Err(_) => return Observation::Unknown,
         Ok(m) => m,
     };
 
-    if object(m) != object(b.meta) || m.kind != b.meta.kind {
+    if object(m) != object(b.meta) || m.kind != b.meta.kind || pipe != b.pipe {
         return Observation::Changed;
     }
     // A failed rmdir can leave an epoch directory in place. Stat alone
@@ -911,7 +947,10 @@ mod tests {
         let mut bytes = [0; 2048];
         let row = attributes::lookup(&parent, &name, Some(Kind::Dir), &mut bytes).unwrap();
         let [common, _, dir, _, _] = row.returned;
-        assert_eq!(common & attrbuf::EPOCH_COMMON, attrbuf::EPOCH_COMMON);
+        assert_eq!(
+            common & attrbuf::COMPARISON_COMMON,
+            attrbuf::COMPARISON_COMMON
+        );
         assert_ne!(dir & attrbuf::ATTR_DIR_MOUNTSTATUS, 0);
         assert_eq!(row.errno, 0);
         assert_eq!(row.name, name.as_bytes());
@@ -920,7 +959,7 @@ mod tests {
         assert!(!row.meta.mount_point);
         assert!(attributes::matches_epoch(
             row.meta,
-            entry(&parent, &name).unwrap()
+            entry(&parent, &name).unwrap().0
         ));
         assert!(attributes::matches_epoch(
             row.meta,

@@ -85,7 +85,7 @@ impl Lab {
         reader: Reader,
         evidence: bool,
     ) -> (Harness, Arc<AtomicUsize>) {
-        let mut rt = explorer_runtime(scope, &self.home, reader);
+        let mut rt = explorer_runtime(vec![scope.to_owned()], &self.home, reader);
         let uid = self.uid;
         let source = self.system.clone();
 
@@ -170,6 +170,75 @@ fn relative_roots_keep_the_original_route() {
             }
         },
     );
+}
+
+// Called inside the bounded no-peer fixture. A hard-linked FIFO needs
+// both the exact stored name and the temporary directory observation.
+pub(super) fn named_pipe(base: &Path, reader: Reader) {
+    let lab = Lab::new(base);
+    let pipe = lab.temp.join("channel");
+    let peer = lab.home.join("peer");
+    fifo(&pipe);
+    fs::hard_link(&pipe, &peer).unwrap();
+    let original = identity(&peer);
+
+    let (mut blocked, factories) = lab.explorer(&lab.temp, reader, false);
+    select(&mut blocked, &lab.temp, &pipe);
+    assert!(blocked.app().sweep_blocked());
+    assert!(blocked.render().contains("Protected location"));
+    assert_eq!(factories.load(Ordering::SeqCst), 0);
+    drop(blocked);
+
+    let (mut t, factories) = lab.explorer(&lab.temp, reader, true);
+    let generation = t.app().generation;
+    select(&mut t, &lab.temp, &pipe);
+    let screen = t.render();
+    let warning = "Temporary files may still be in use.";
+    let risk = "Removing pipe names can disrupt jobs.";
+    assert!(
+        screen.contains("1 entry · 1 root · 1 named pipe"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains(warning) && screen.contains(risk),
+        "{screen}"
+    );
+
+    t.resize(40, 10);
+    let mut compact = t.render();
+
+    for _ in 0..6 {
+        assert!(compact.contains("[ Cancel ]    Delete"), "{compact}");
+        assert!(compact.contains(risk), "{compact}");
+
+        if compact.contains(warning) {
+            break;
+        }
+
+        t.key(KeyCode::Down);
+        compact = t.render();
+    }
+
+    assert!(compact.contains(warning), "{compact}");
+    t.key(KeyCode::Enter);
+    assert_eq!(factories.load(Ordering::SeqCst), 0);
+    assert_eq!(identity(&pipe), original);
+    assert_eq!(fs::symlink_metadata(&peer).unwrap().nlink(), 2);
+
+    t.chars("W");
+    assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
+    confirm(&mut t);
+    assert!(t.pump_until(UI_WAIT, |a| a.sweep_refreshed()));
+    assert!(t.settle());
+    let receipt = t.app().sweep_receipt();
+    assert_eq!(receipt.stopped, None, "{receipt:?}");
+    assert_eq!(receipt.attempts().len(), 1);
+    assert_eq!(receipt.counts().removed, 1);
+    assert_eq!(factories.load(Ordering::SeqCst), 1);
+    assert_eq!(t.app().generation, generation + 1);
+    assert!(!pipe.try_exists().unwrap());
+    assert_eq!(identity(&peer), original);
+    assert_eq!(fs::symlink_metadata(&peer).unwrap().nlink(), 1);
 }
 
 #[test]

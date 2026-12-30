@@ -22,9 +22,9 @@
 
 use super::{FstatatDir, fstatat_name, read_fstatat};
 use crate::platform::attrbuf::{self, BulkEntry, REQ_COMMON, REQ_DIR, REQ_FILE, Verdict};
-use crate::platform::{FsError, Kind, Listing, Meta, SysOp};
+use crate::platform::{FsError, Kind, Listing, Meta, PipeEvidence, SysOp};
 use rustix::fd::{AsRawFd, OwnedFd};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 
@@ -37,12 +37,52 @@ fn agrees_with_directory(row: &BulkEntry<'_>, stat: &Meta) -> bool {
     let m = &row.meta;
     // A full record must itself pass the parser's proof checks. A partial
     // one must still agree on every comparable field it supplies.
-    let complete = bits & EPOCH_COMMON == EPOCH_COMMON && dir & ATTR_DIR_MOUNTSTATUS != 0;
+    let complete = bits & COMPARISON_COMMON == COMPARISON_COMMON && dir & ATTR_DIR_MOUNTSTATUS != 0;
     (!complete || m.epoch_birth)
         && !m.mount_point
         && file == 0
         && (bits & ATTR_CMN_OBJTYPE == 0 || m.kind == stat.kind)
-        && (bits & ATTR_CMN_DEVID == 0 || m.dev == stat.dev)
+        && common_fields_agree(row, stat)
+}
+
+// A no-follow stat can replace an incomplete bulk observation. It cannot
+// resolve a contradiction between two successful observations of a pipe.
+fn fallback_pipe(
+    row: &BulkEntry<'_>,
+    bulk: PipeEvidence,
+    stat: &Meta,
+    pipe: PipeEvidence,
+) -> PipeEvidence {
+    use attrbuf::*;
+
+    if row.errno != 0 || (bulk == PipeEvidence::None && pipe == PipeEvidence::None) {
+        return pipe;
+    }
+
+    let [bits, _, dir, file, _] = row.returned;
+    let m = &row.meta;
+    let agrees = pipe == PipeEvidence::Fifo
+        && (bits & ATTR_CMN_OBJTYPE == 0 || bulk == PipeEvidence::Fifo)
+        && dir == 0
+        && common_fields_agree(row, stat)
+        && (file & ATTR_FILE_ALLOCSIZE == 0 || m.allocated == stat.allocated)
+        && (file & ATTR_FILE_DATALENGTH == 0 || m.size == stat.size)
+        && (file & ATTR_FILE_LINKCOUNT == 0 || m.nlink == stat.nlink);
+
+    if agrees {
+        pipe
+    } else {
+        PipeEvidence::Unverified
+    }
+}
+
+fn common_fields_agree(row: &BulkEntry<'_>, stat: &Meta) -> bool {
+    use attrbuf::*;
+
+    let bits = row.returned[0];
+    let m = &row.meta;
+
+    (bits & ATTR_CMN_DEVID == 0 || m.dev == stat.dev)
         && (bits & ATTR_CMN_FILEID == 0 || m.ino == stat.ino)
         && (bits & ATTR_CMN_CRTIME == 0 || m.btime == stat.btime)
         && (bits & ATTR_CMN_MODTIME == 0 || m.mtime == stat.mtime)
@@ -72,8 +112,8 @@ pub trait Source: Send + std::fmt::Debug {
     /// One `getattrlistbulk` call; returns the number of entries (0 = end)
     /// or the errno.
     fn fill(&mut self, buf: &mut [u8]) -> Result<usize, i32>;
-    /// `fstatat(dirfd, name, AT_SYMLINK_NOFOLLOW)`.
-    fn stat(&self, name: &[u8]) -> Result<Meta, FsError>;
+    /// `fstatat(dirfd, name, AT_SYMLINK_NOFOLLOW)` metadata and S_IFIFO bit.
+    fn stat(&self, name: &[u8]) -> Result<(Meta, bool), FsError>;
     /// Switches to `readdir` + `fstatat` from the first entry.
     fn into_fallback(self, mounts: Vec<OsString>) -> Result<Self::Fallback, FsError>;
 }
@@ -122,8 +162,8 @@ impl Source for FdSource {
         Ok(n as usize)
     }
 
-    fn stat(&self, name: &[u8]) -> Result<Meta, FsError> {
-        fstatat_name(&self.fd, name)
+    fn stat(&self, name: &[u8]) -> Result<(Meta, bool), FsError> {
+        fstatat_name(&self.fd, name).map(|(meta, pipe)| (meta, pipe == PipeEvidence::Fifo))
     }
 
     fn into_fallback(self, mounts: Vec<OsString>) -> Result<FstatatDir, FsError> {
@@ -152,7 +192,10 @@ pub(super) fn assert_epoch_record(fd: OwnedFd, name: &[u8], expected: Meta) {
     let row = rows.iter().find(|row| row.name == name).unwrap();
     let [common, _, dir, _, _] = row.returned;
     assert_eq!(row.errno, 0);
-    assert_eq!(common & attrbuf::EPOCH_COMMON, attrbuf::EPOCH_COMMON);
+    assert_eq!(
+        common & attrbuf::COMPARISON_COMMON,
+        attrbuf::COMPARISON_COMMON
+    );
     assert_ne!(dir & attrbuf::ATTR_DIR_MOUNTSTATUS, 0);
     assert!(super::attributes::matches_epoch(row.meta, expected));
     println!(
@@ -166,9 +209,10 @@ enum Mode<S: Source> {
     Bulk(S),
     Fallback {
         reader: S::Fallback,
-        /// Names already returned by the bulk phase.
-        seen: HashSet<Vec<u8>>,
-        scratch: Listing,
+        /// Recover the original observation when stat revisits its name.
+        seen: HashMap<Vec<u8>, (usize, PipeEvidence)>,
+        // Allocate the second listing only on an actual rewind.
+        scratch: Box<Listing>,
     },
     /// A fallback could not be set up; the error has been returned.
     Failed,
@@ -180,7 +224,7 @@ pub struct BulkDir<S: Source = FdSource> {
     mode: Mode<S>,
     buf: Vec<u8>,
     /// Entries parsed from the last call but not yet handed out.
-    pending: Vec<(Vec<u8>, Meta, Option<FsError>)>,
+    pending: Vec<(Vec<u8>, Meta, Option<FsError>, PipeEvidence)>,
     done: bool,
     /// Names of entries that are mount points (used when the kernel does not
     /// report the mount status, and by the fallback).
@@ -213,9 +257,20 @@ impl<S: Source> BulkDir<S> {
 
     /// Applies the attribute contract to one entry, re-examining it with
     /// `fstatat` when the buffer cannot be trusted for it.
-    fn accept(&self, src: &S, e: &BulkEntry<'_>) -> (Meta, Option<FsError>) {
+    fn accept(
+        &self,
+        src: &S,
+        e: &BulkEntry<'_>,
+        bulk: PipeEvidence,
+    ) -> (Meta, Option<FsError>, PipeEvidence) {
         let stat = |mount: Option<bool>| match src.stat(e.name) {
-            Ok(mut m) => {
+            Ok((mut m, fifo)) => {
+                let pipe = if fifo {
+                    PipeEvidence::Fifo
+                } else {
+                    PipeEvidence::None
+                };
+
                 if m.kind == Kind::Dir {
                     m.mount_point = mount.unwrap_or_else(|| self.is_mount(e.name));
                     if m.epoch_birth
@@ -224,7 +279,8 @@ impl<S: Source> BulkDir<S> {
                         m.epoch_birth = false;
                     }
                 }
-                (m, None)
+
+                (m, None, fallback_pipe(e, bulk, &m, pipe))
             }
             Err(err) => {
                 let kind = if e.returned[0] & attrbuf::ATTR_CMN_OBJTYPE != 0 {
@@ -232,17 +288,27 @@ impl<S: Source> BulkDir<S> {
                 } else {
                     Kind::Unknown
                 };
+
+                // A failed stat cannot complete the public row. A FIFO
+                // identity returned by the first lookup still constrains
+                // other names of the allocation, even on ENOENT.
+                let pipe = match bulk {
+                    PipeEvidence::None => PipeEvidence::None,
+                    _ => PipeEvidence::Unverified,
+                };
+
                 (
                     Meta {
                         kind,
                         ..Meta::default()
                     },
                     Some(err),
+                    pipe,
                 )
             }
         };
         match attrbuf::check(e) {
-            Verdict::Complete(m) => (m, None),
+            Verdict::Complete(m) => (m, None, bulk),
             // Directories are re-examined with `fstatat`, because
             // getattrlistbulk describes the directory *entry*, which differs
             // from what opening it yields in two cases:
@@ -261,21 +327,30 @@ impl<S: Source> BulkDir<S> {
 
     /// Switches to the fallback reader; the names already returned are taken
     /// from `out`.
-    fn fall_back(&mut self, out: &Listing) -> Result<(), FsError> {
+    fn fall_back(&mut self, out: &mut Listing) -> Result<(), FsError> {
         let Mode::Bulk(src) = std::mem::replace(&mut self.mode, Mode::Failed) else {
             return Ok(());
         };
         let base = self.base.unwrap_or(out.len());
-        let seen = out.entries()[base..]
-            .iter()
-            .map(|e| out.name(e).to_vec())
-            .collect();
+        let mut seen = HashMap::new();
+
+        for i in base..out.len() {
+            let e = &out.entries[i];
+            seen.insert(out.name(e).to_vec(), (i, e.pipe));
+
+            // After a rewind, an absent name or failed stat must not
+            // silently leave an earlier pipe eligible for review.
+            if e.pipe == PipeEvidence::Fifo {
+                out.entries[i].pipe = PipeEvidence::Unverified;
+            }
+        }
+
         let reader = src.into_fallback(std::mem::take(&mut self.mounts))?;
         self.pending.clear();
         self.mode = Mode::Fallback {
             reader,
             seen,
-            scratch: Listing::default(),
+            scratch: Box::default(),
         };
         Ok(())
     }
@@ -284,8 +359,8 @@ impl<S: Source> BulkDir<S> {
         self.base.get_or_insert(out.len());
         let mut n = 0;
         while n < max {
-            if let Some((name, meta, err)) = self.pending.pop() {
-                out.push(&name, meta, err);
+            if let Some((name, meta, err, pipe)) = self.pending.pop() {
+                out.push_observed(&name, meta, err, pipe);
                 n += 1;
                 continue;
             }
@@ -303,13 +378,34 @@ impl<S: Source> BulkDir<S> {
                     let more = reader.read_batch(scratch, max - n);
                     for e in scratch.entries() {
                         let name = scratch.name(e);
-                        if !seen.contains(name) {
-                            out.push(name, e.meta, e.error);
-                            n += 1;
+                        if let Some((i, pipe)) = seen.get_mut(name) {
+                            // Preserve the first row and accounting. Only the
+                            // private evidence can change on a second sighting.
+                            // The scanner appends into one listing. Other
+                            // callers may drain or replace it between reads.
+                            // Suppress the repeat without editing a new row.
+                            if !out.entries.get(*i).is_some_and(|e| out.name(e) == name) {
+                                continue;
+                            }
+
+                            let prior = &mut out.entries[*i];
+                            *pipe = pipe.reconcile(&prior.meta, e.pipe, &e.meta);
+                            prior.pipe = *pipe;
+                            if *pipe == PipeEvidence::Unverified {
+                                out.pipe_hint = true;
+                                if e.error.is_none() && e.meta.kind != Kind::Dir {
+                                    out.displaced.push((e.meta.id(), e.meta.btime));
+                                }
+                            }
+                        } else {
+                            out.push_observed(name, e.meta, e.error, e.pipe);
                         }
                     }
+
+                    // Revisited names also consume the batch budget. Return
+                    // to the worker for its cancellation check.
                     match more {
-                        Ok(true) => continue,
+                        Ok(true) => return Ok(true),
                         Ok(false) => {
                             self.done = true;
                             return Ok(false);
@@ -331,8 +427,11 @@ impl<S: Source> BulkDir<S> {
                 }
                 Err(errno) => return Err(FsError::os(SysOp::Getattrlistbulk, errno)),
             };
-            let mut parsed: Vec<BulkEntry<'_>> = Vec::with_capacity(count);
-            if attrbuf::parse(&self.buf, count, &mut parsed).is_err() {
+
+            let mut parsed = Vec::with_capacity(count);
+
+            if attrbuf::parse_observed(&self.buf, count, |e, pipe| parsed.push((e, pipe))).is_err()
+            {
                 drop(parsed);
                 self.fall_back(out)?;
                 continue;
@@ -342,12 +441,23 @@ impl<S: Source> BulkDir<S> {
                 return Ok(false);
             };
             let mut batch = Vec::with_capacity(count);
-            for e in &parsed {
+
+            for (e, pipe) in &parsed {
                 if e.name == b"." || e.name == b".." {
                     continue;
                 }
-                let (meta, err) = self.accept(src, e);
-                batch.push((e.name.to_vec(), meta, err));
+
+                let (meta, err, pipe) = self.accept(src, e, *pipe);
+                let identity = attrbuf::ATTR_CMN_DEVID | attrbuf::ATTR_CMN_FILEID;
+
+                if pipe == PipeEvidence::Unverified
+                    && e.returned[0] & identity == identity
+                    && e.meta.kind != Kind::Dir
+                {
+                    out.displaced.push((e.meta.id(), e.meta.btime));
+                }
+
+                batch.push((e.name.to_vec(), meta, err, pipe));
             }
             batch.reverse(); // `pending` is popped from the back
             self.pending = batch;
@@ -410,6 +520,7 @@ mod tests {
         /// Raw buffer to return instead (malformed input).
         raw: VecDeque<Vec<u8>>,
         stats: Entries,
+        stat_fifo: bool,
         /// Entries the fallback lists; `None` = setting it up fails.
         fallback: Option<Entries>,
         fallback_fails_after: Option<usize>,
@@ -434,12 +545,13 @@ mod tests {
             }
         }
 
-        fn stat(&self, name: &[u8]) -> Result<Meta, FsError> {
+        fn stat(&self, name: &[u8]) -> Result<(Meta, bool), FsError> {
             self.stats
                 .iter()
                 .find(|(n, _)| n == name)
                 .map(|(_, r)| *r)
                 .unwrap_or(Err(FsError::os(SysOp::Lstat, libc::ENOENT)))
+                .map(|meta| (meta, self.stat_fifo))
         }
 
         fn into_fallback(self, _: Vec<OsString>) -> Result<FakeFallback, FsError> {
@@ -447,6 +559,7 @@ mod tests {
                 None => Err(FsError::os(SysOp::Readdir, libc::EIO)),
                 Some(entries) => Ok(FakeFallback {
                     entries: entries.into(),
+                    stat_fifo: self.stat_fifo,
                     fails_after: self.fallback_fails_after,
                     read: 0,
                 }),
@@ -456,6 +569,7 @@ mod tests {
 
     #[derive(Debug)]
     struct FakeFallback {
+        stat_fifo: bool,
         entries: VecDeque<(Vec<u8>, Result<Meta, FsError>)>,
         fails_after: Option<usize>,
         read: usize,
@@ -472,6 +586,9 @@ mod tests {
                 };
                 self.read += 1;
                 match m {
+                    Ok(m) if self.stat_fifo => {
+                        out.push_observed(&name, m, None, PipeEvidence::Fifo)
+                    }
                     Ok(m) => out.push(&name, m, None),
                     Err(e) => out.push(&name, Meta::default(), Some(e)),
                 }
@@ -490,6 +607,102 @@ mod tests {
                 Ok(false) => return (out, None),
                 Err(e) => return (out, Some(e)),
             }
+        }
+    }
+
+    #[test]
+    fn fallback_recovers_missing_fifo_fields_but_never_conflicts() {
+        let mut spec = Spec::file(b"input.c", 42, 0, 0);
+        spec.objtype = a::VFIFO;
+        let buf = buffer(&[spec.clone()]);
+        let (row, _, _) = a::parse_first(&buf).unwrap();
+        let meta = row.meta;
+        let stat = || vec![(spec.name.clone(), Ok(meta))];
+
+        let observed = |source| {
+            let (out, err) = drain(source, 1);
+            assert_eq!(err, None);
+            assert_eq!(out.len(), 1);
+            out.entries()[0]
+        };
+
+        let complete = observed(Fake {
+            fills: [Ok(vec![spec.clone()])].into(),
+            ..Fake::default()
+        });
+        assert_eq!(complete.pipe, PipeEvidence::Fifo);
+        assert_eq!(complete.error, None);
+
+        let mut partial = spec.clone();
+        partial.file &= !a::ATTR_FILE_ALLOCSIZE;
+
+        let examine = |s: Spec, stat_fifo| {
+            observed(Fake {
+                fills: [Ok(vec![s])].into(),
+                stats: stat(),
+                stat_fifo,
+                ..Fake::default()
+            })
+        };
+
+        assert_eq!(examine(partial.clone(), true).pipe, PipeEvidence::Fifo);
+        assert_eq!(
+            examine(partial.clone(), false).pipe,
+            PipeEvidence::Unverified
+        );
+        let edits: &[fn(&mut Spec)] = &[
+            |s| s.objtype = 6, // socket
+            |s| s.datalen = -1,
+            |s| s.times[0].0 += 1,
+            |s| s.mode ^= 1,
+            |s| s.nlink += 1,
+            |s| s.ino += 1,
+        ];
+
+        for edit in edits {
+            let mut conflict = partial.clone();
+            edit(&mut conflict);
+            assert_eq!(examine(conflict, true).pipe, PipeEvidence::Unverified);
+        }
+
+        // The fallback row now owns the public accounting. The original
+        // identity must still block an otherwise uncontradicted peer.
+        let replaced = Meta { ino: 11, ..meta };
+        let (mut out, err) = drain(
+            Fake {
+                fills: [Ok(vec![partial])].into(),
+                stats: vec![(spec.name.clone(), Ok(replaced))],
+                stat_fifo: true,
+                ..Fake::default()
+            },
+            1,
+        );
+        assert_eq!(err, None);
+        assert_eq!(out.entries()[0].meta, replaced);
+        assert_eq!(out.displaced, [(meta.id(), meta.btime)]);
+        out.clear();
+        assert!(out.displaced.is_empty());
+
+        let mut missing = spec.clone();
+        missing.cmn &= !a::ATTR_CMN_OBJTYPE;
+        assert_eq!(examine(missing.clone(), true).pipe, PipeEvidence::Fifo);
+        let failed = observed(Fake {
+            fills: [Ok(vec![missing])].into(),
+            ..Fake::default()
+        });
+        assert!(failed.error.is_some());
+        assert_eq!(failed.pipe, PipeEvidence::None);
+
+        for raw in [VecDeque::new(), VecDeque::from([vec![1, 0, 0, 0]])] {
+            let fallback = observed(Fake {
+                fills: [Err(libc::ENOTSUP)].into(),
+                raw,
+                fallback: Some(stat()),
+                stat_fifo: true,
+                ..Fake::default()
+            });
+            assert_eq!(fallback.pipe, PipeEvidence::Fifo);
+            assert_eq!(fallback.meta, meta);
         }
     }
 
@@ -739,6 +952,190 @@ mod tests {
         assert!(err.is_none());
         let names: Vec<_> = rows(&l).into_iter().map(|r| r.0).collect();
         assert_eq!(names, vec!["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn repeated_names_corroborate_fifo_observations_on_rewind() {
+        use PipeEvidence::{Fifo, Unverified};
+
+        let mut pipe = Spec::file(b"p", 42, 0, 0);
+        pipe.objtype = a::VFIFO;
+        let meta = a::parse_first(&buffer(&[pipe.clone()])).unwrap().0.meta;
+        let mut socket = pipe.clone();
+        socket.objtype = 6;
+        let mut regular = pipe.clone();
+        regular.objtype = 1;
+
+        for (first, observed, stat_fifo, expected) in [
+            (&pipe, Some(Ok(meta)), true, Fifo),
+            (&pipe, Some(Ok(Meta { atime: 8, ..meta })), true, Fifo),
+            (&pipe, Some(Ok(meta)), false, Unverified),
+            (&socket, Some(Ok(meta)), true, Unverified),
+            (&regular, Some(Ok(meta)), true, Unverified),
+            (&pipe, Some(Ok(Meta { ino: 22, ..meta })), true, Unverified),
+            (&pipe, Some(Ok(Meta { nlink: 2, ..meta })), true, Unverified),
+            (
+                &pipe,
+                Some(Err(FsError::os(SysOp::Lstat, libc::ENOENT))),
+                false,
+                Unverified,
+            ),
+            (&pipe, None, false, Unverified),
+        ] {
+            let src = Fake {
+                fills: [Ok(vec![first.clone()]), Err(libc::ENOTSUP)].into(),
+                fallback: Some(
+                    observed
+                        .into_iter()
+                        .map(|r| (pipe.name.clone(), r))
+                        .collect(),
+                ),
+                stat_fifo,
+                ..Fake::default()
+            };
+            let (l, err) = drain(src, 1);
+            assert_eq!(err, None);
+            assert_eq!(l.len(), 1);
+            let e = l.entries()[0];
+            assert_eq!(l.name(&e), b"p");
+            let original = a::parse_first(&buffer(std::slice::from_ref(first)))
+                .unwrap()
+                .0
+                .meta;
+            assert_eq!(e.meta, original);
+            assert_eq!(e.error, None);
+            assert_eq!(e.pipe, expected);
+            let discarded: Vec<_> = observed
+                .and_then(Result::ok)
+                .filter(|_| expected == Unverified)
+                .map(|m| (m.id(), m.btime))
+                .into_iter()
+                .collect();
+            assert_eq!(l.displaced, discarded);
+        }
+    }
+
+    #[test]
+    fn failed_fifo_stat_retains_only_the_returned_private_identity() {
+        let mut peer = Spec::file(b"q", 42, 0, 512);
+        peer.objtype = a::VFIFO;
+        peer.nlink = 1;
+        let mut partial = peer.clone();
+        partial.name = b"p".to_vec();
+        partial.file &= !a::ATTR_FILE_ALLOCSIZE;
+        partial.nlink = 2;
+        let mut independent = peer.clone();
+        independent.ino = 43;
+        independent.name = b"z".to_vec();
+
+        for missing in [
+            0,
+            a::ATTR_CMN_CRTIME,
+            a::ATTR_CMN_FILEID,
+            a::ATTR_CMN_DEVID,
+            a::ATTR_CMN_OBJTYPE,
+        ] {
+            let mut first = partial.clone();
+            first.cmn &= !missing;
+            let (out, err) = drain(
+                Fake {
+                    fills: [Ok(vec![first]), Ok(vec![peer.clone(), independent.clone()])].into(),
+                    // Unscripted fallback stat returns ENOENT.
+                    ..Fake::default()
+                },
+                1,
+            );
+
+            assert_eq!(err, None);
+            let rows = out.entries();
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0].error.unwrap().class, ErrClass::Vanished);
+            assert_eq!(rows[0].meta.ino, 0);
+            assert_eq!(rows[1].pipe, PipeEvidence::Fifo);
+            assert_eq!(rows[2].pipe, PipeEvidence::Fifo);
+            let m = rows[1].meta;
+            assert_eq!((m.nlink, m.allocated), (1, 512));
+
+            if missing == 0 || missing == a::ATTR_CMN_CRTIME {
+                assert_eq!(
+                    out.displaced,
+                    [(m.id(), if missing == 0 { m.btime } else { 0 })]
+                );
+            } else {
+                assert!(out.displaced.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn rewind_accepts_cumulative_cleared_and_replaced_output_batches() {
+        for mode in ["cumulative", "clear", "replace", "reuse"] {
+            let src = Fake {
+                fills: [Ok(files(&["a", "b"])), Err(libc::ENOTSUP)].into(),
+                fallback: Some(listed(&["a", "b", "c"])),
+                ..Fake::default()
+            };
+            let mut reader = BulkDir::with_source(src, Vec::new());
+            let mut out = Listing::default();
+
+            // First read consumes the bulk rows and the first repeated name.
+            assert!(reader.read_batch(&mut out, 3).unwrap());
+            let mut names: Vec<_> = out.entries().iter().map(|e| out.name(e).to_vec()).collect();
+            assert_eq!(names, [b"a", b"b"]);
+
+            match mode {
+                "clear" => out.clear(),
+                "replace" => out = Listing::default(),
+                "reuse" => {
+                    out.clear();
+                    for name in [b"x", b"y"] {
+                        out.push_observed(
+                            name,
+                            stat_meta(73, 0, 0, Kind::Other),
+                            None,
+                            PipeEvidence::Fifo,
+                        );
+                    }
+                }
+                _ => {}
+            }
+
+            let start = out.len();
+            assert_eq!(reader.read_batch(&mut out, 3), Ok(false), "{mode}");
+            names.extend(out.entries()[start..].iter().map(|e| out.name(e).to_vec()));
+            assert_eq!(names, [b"a", b"b", b"c"]);
+            if mode == "reuse" {
+                assert!(
+                    out.entries()[..2]
+                        .iter()
+                        .all(|e| e.pipe == PipeEvidence::Fifo)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rewind_yields_between_batches_of_repeated_names() {
+        let src = Fake {
+            fills: [Ok(files(&["a", "b"])), Err(libc::ENOTSUP)].into(),
+            fallback: Some(listed(&["a", "b", "c"])),
+            ..Fake::default()
+        };
+        let mut reader = BulkDir::with_source(src, Vec::new());
+        let mut listing = Listing::default();
+        assert!(reader.read_batch(&mut listing, 2).unwrap());
+
+        for read in [1, 2] {
+            assert!(reader.read_batch(&mut listing, 1).unwrap());
+            assert_eq!(listing.len(), 2);
+            let Mode::Fallback { reader, .. } = &reader.mode else {
+                panic!("expected a rewind")
+            };
+            assert_eq!(reader.read, read);
+        }
+
+        assert!(!reader.read_batch(&mut listing, 2).unwrap());
+        assert_eq!(listing.len(), 3);
     }
 
     #[test]

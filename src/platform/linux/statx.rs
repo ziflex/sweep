@@ -23,7 +23,7 @@
 //! is `#[non_exhaustive]`, so synthetic records for tests could not be built
 //! from it.
 
-use crate::platform::{FsError, Kind, Meta, SysOp};
+use crate::platform::{FileId, FsError, Kind, Meta, PipeEvidence, SysOp};
 use rustix::fs::{Statx, StatxAttributes, StatxFlags, StatxTimestamp};
 
 /// Fields requested for every entry.
@@ -47,10 +47,9 @@ pub(crate) const REQUIRED: StatxFlags = StatxFlags::TYPE
     .union(StatxFlags::SIZE)
     .union(StatxFlags::BLOCKS);
 
-/// Fields one record must report before its zero creation time counts as
-/// the epoch: the creation time itself and the fields every later check
-/// compares with it.
-const EPOCH_EVIDENCE: StatxFlags = StatxFlags::BTIME
+/// Additional comparison fields required for a FIFO, an epoch observation
+/// and every live removal check.
+pub(super) const COMPARISON_FIELDS: StatxFlags = StatxFlags::BTIME
     .union(StatxFlags::NLINK)
     .union(StatxFlags::MTIME)
     .union(StatxFlags::CTIME);
@@ -125,6 +124,51 @@ impl Record {
         StatxAttributes::from_bits_retain(self.attributes).contains(StatxAttributes::AUTOMOUNT)
     }
 
+    /// Only a returned type can identify a pipe. The remaining comparisons
+    /// must also come from this record, including genuine zero timestamps.
+    pub(crate) fn pipe(&self) -> PipeEvidence {
+        let mask = StatxFlags::from_bits_retain(self.mask);
+
+        if !mask.contains(StatxFlags::TYPE) || u32::from(self.mode) & libc::S_IFMT != libc::S_IFIFO
+        {
+            PipeEvidence::None
+        } else if mask.contains(REQUIRED | COMPARISON_FIELDS) {
+            PipeEvidence::Fifo
+        } else {
+            PipeEvidence::Unverified
+        }
+    }
+
+    /// Roots and directory entries use the same returned fields. A failed
+    /// conversion yields no public metadata, but a returned FIFO identity
+    /// can still contradict an otherwise complete observation of a peer.
+    pub(super) fn for_scan(
+        &self,
+        displaced: &mut Vec<(FileId, i64)>,
+    ) -> Result<(Meta, u64, PipeEvidence), FsError> {
+        let pipe = self.pipe();
+        let (meta, mount) = meta_of(self).inspect_err(|_| {
+            let mask = StatxFlags::from_bits_retain(self.mask);
+
+            if pipe != PipeEvidence::None && mask.contains(StatxFlags::INO) {
+                let id = FileId {
+                    dev: device(self.dev_major, self.dev_minor),
+                    ino: self.ino,
+                };
+
+                let birth = if mask.contains(StatxFlags::BTIME) {
+                    ns(self.btime)
+                } else {
+                    0
+                };
+
+                displaced.push((id, birth));
+            }
+        })?;
+
+        Ok((meta, mount, pipe))
+    }
+
     /// The kernel reported a creation time of exactly the epoch, in the same
     /// record as the link count and the modification and change times.
     ///
@@ -132,7 +176,7 @@ impl Record {
     /// reports no creation time at all, so its zero is never this evidence
     /// (docs/execution.md, *Epoch creation times*).
     pub(crate) fn epoch_birth(&self) -> bool {
-        StatxFlags::from_bits_retain(self.mask).contains(EPOCH_EVIDENCE)
+        StatxFlags::from_bits_retain(self.mask).contains(COMPARISON_FIELDS)
             && self.btime == Time::default()
     }
 }
@@ -252,6 +296,55 @@ pub(crate) mod tests {
     fn without(mut r: Record, bit: StatxFlags) -> Record {
         r.mask &= !bit.bits();
         r
+    }
+
+    #[test]
+    fn fifo_needs_the_returned_type_and_comparison_fields() {
+        let mut r = record(Kind::Other, 7);
+        r.mode = libc::S_IFIFO as u16;
+        let (m, _) = meta_of(&r).unwrap();
+        assert_eq!((m.kind, m.mode), (Kind::Other, 0));
+        assert_eq!(r.pipe(), PipeEvidence::Fifo);
+        assert_eq!(without(r, StatxFlags::ATIME).pipe(), PipeEvidence::Fifo);
+        assert_eq!(without(r, StatxFlags::TYPE).pipe(), PipeEvidence::None);
+
+        for bit in (REQUIRED | COMPARISON_FIELDS) - StatxFlags::TYPE {
+            assert_eq!(without(r, bit).pipe(), PipeEvidence::Unverified, "{bit:?}");
+        }
+
+        for bit in REQUIRED {
+            let mut discarded = Vec::new();
+            assert!(without(r, bit).for_scan(&mut discarded).is_err());
+
+            if bit == StatxFlags::TYPE || bit == StatxFlags::INO {
+                assert!(discarded.is_empty());
+            } else {
+                assert_eq!(discarded, [(m.id(), m.btime)]);
+            }
+        }
+
+        let mut discarded = Vec::new();
+        let overflow = Record {
+            blocks: u64::MAX,
+            ..r
+        };
+        assert!(overflow.for_scan(&mut discarded).is_err());
+        assert_eq!(discarded, [(m.id(), m.btime)]);
+
+        for mode in [
+            libc::S_IFSOCK,
+            libc::S_IFBLK,
+            libc::S_IFCHR,
+            0,
+            libc::S_IFMT,
+        ] {
+            let other = Record {
+                mode: mode as u16,
+                ..r
+            };
+            assert_eq!(meta_of(&other).unwrap().0, m);
+            assert_eq!(other.pipe(), PipeEvidence::None);
+        }
     }
 
     #[test]

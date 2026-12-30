@@ -90,7 +90,10 @@ jobs:
       - name: Rust style (advisory diagnostics)
         run: python3 scripts/style.py
       - name: Tests
-        run: cargo test --locked --lib --bins --tests --examples
+        shell: bash
+        run: |
+          cargo test --locked --lib --bins --tests --examples 2>&1 | tee "$RUNNER_TEMP/native.log"
+          grep -F 'test execute::fixtures::named_pipes ... ok' "$RUNNER_TEMP/native.log"
       - name: Darwin qualification tests (metadata of /usr and /Library/Apple only)
         run: cargo test --locked --test darwin -- --ignored
       - name: Explorer (TestBackend goldens, runtime, pseudoterminal incl. bare sweep)
@@ -282,6 +285,7 @@ jobs:
             linux_review_runs_one_live_inspection_and_never_sweeps \
             linux_live_inspection_reports_and_restores \
             execute::linux_fixtures::native_removal \
+            execute::linux_fixtures::named_pipes \
             execute::linux_fixtures::changed_folders_preserve_unrelated_work \
             execute::linux_fixtures::changes_protection_and_interruption \
             execute::linux_fixtures::symlinked_home_protects_every_spelling \

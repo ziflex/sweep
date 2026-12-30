@@ -65,7 +65,10 @@ mod reader;
 pub(crate) mod removal;
 mod statx;
 
-use super::{DirReader, ErrClass, FileId, FsError, Kind, Listing, Meta, Provider, Resolved, SysOp};
+use super::{
+    DirReader, ErrClass, FileId, FsError, Kind, Listing, Meta, Provider, Resolved, RootEvidence,
+    SysOp,
+};
 use reader::{FdSource, Reader};
 use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, ResolveFlags, StatFs, StatxFlags};
@@ -187,7 +190,7 @@ impl Linux {
 
 /// `statx` of `path` without following a final symbolic link or triggering
 /// an automount, under the metadata contract.
-fn stat_path(path: &Path) -> Result<(Meta, u64), FsError> {
+fn stat_record(path: &Path) -> Result<statx::Record, FsError> {
     let x = rustix::fs::statx(
         CWD,
         path,
@@ -195,7 +198,11 @@ fn stat_path(path: &Path) -> Result<(Meta, u64), FsError> {
         statx::REQUEST,
     )
     .map_err(|e| FsError::os(SysOp::Lstat, e.raw_os_error()))?;
-    statx::meta_of(&statx::Record::from(&x))
+    Ok(statx::Record::from(&x))
+}
+
+fn stat_path(path: &Path) -> Result<(Meta, u64), FsError> {
+    statx::meta_of(&stat_record(path)?)
 }
 
 /// `f_type` is a signed or unsigned word depending on the architecture.
@@ -304,6 +311,17 @@ impl Provider for Linux {
     }
 
     fn resolve_root_with_mount(&self, path: &Path) -> Result<(Resolved, Option<u64>), FsError> {
+        let mut evidence = RootEvidence::default();
+        let root = self.resolve_root_for_scan(path, &|| false, &mut evidence)?;
+        Ok((root, evidence.parent_mount))
+    }
+
+    fn resolve_root_for_scan(
+        &self,
+        path: &Path,
+        _stale: &dyn Fn() -> bool,
+        evidence: &mut RootEvidence,
+    ) -> Result<Resolved, FsError> {
         let abs = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -312,20 +330,21 @@ impl Provider for Linux {
                 .join(path)
         };
         let resolved = entry_path(&abs).map_err(|e| FsError::from_io(SysOp::Realpath, &e))?;
-        let meta = self.lstat(&resolved)?;
+        let (meta, _, pipe) = stat_record(&resolved)?.for_scan(&mut evidence.displaced)?;
         let parent = resolved.parent().and_then(|p| stat_path(p).ok());
         // Linux looks names up byte for byte: the requested final component
         // is the stored one. Case-folded directories are not qualified.
         let name = resolved.file_name().map(|n| n.as_bytes().to_vec());
-        Ok((
-            Resolved {
-                path: resolved,
-                meta,
-                parent: parent.map(|(m, _)| m.id()),
-                name,
-            },
-            parent.map(|(_, mount)| mount),
-        ))
+
+        evidence.parent_mount = parent.map(|(_, mount)| mount);
+        evidence.pipe = pipe;
+
+        Ok(Resolved {
+            path: resolved,
+            meta,
+            parent: parent.map(|(m, _)| m.id()),
+            name,
+        })
     }
 
     fn lstat(&self, path: &Path) -> Result<Meta, FsError> {

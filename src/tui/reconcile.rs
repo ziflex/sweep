@@ -5,7 +5,7 @@
 //! entry stays selected only if the new result has, at exactly the same
 //! path, an entry that is demonstrably the same object:
 //!
-//! * same kind;
+//! * same kind, including the no-follow FIFO distinction within Other;
 //! * same `(device, inode, birth time)` ([`crate::storage::Node::object_id`]):
 //!   a reused inode number has a different birth time;
 //! * for a non-directory, the same parent directory `(device, inode)`
@@ -30,7 +30,7 @@
 //! revalidate the live filesystem.
 
 use super::locate;
-use crate::platform::Kind;
+use crate::platform::{Kind, PipeEvidence};
 use crate::storage::{AllocId, NodeId, RootRecord, RootStatus, ScanResult, State};
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
@@ -90,6 +90,7 @@ pub struct Dropped {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fingerprint {
     kind: Kind,
+    pipe: PipeEvidence,
     object: Option<AllocId>,
     /// Parent directory `(device, inode)` from the tree or root resolution.
     parent: Option<(u64, u64)>,
@@ -107,6 +108,7 @@ impl Fingerprint {
         };
         Fingerprint {
             kind: n.kind(),
+            pipe: n.pipe(),
             object: n.object_id(),
             parent: parent.map(|p| (p.dev, p.ino)),
             skipped: n.state().skipped(),
@@ -115,7 +117,11 @@ impl Fingerprint {
 
     /// Whether `new` is demonstrably the same object as `self`.
     pub fn check(&self, new: &Fingerprint) -> Result<(), Reason> {
-        if self.kind != new.kind {
+        if self.pipe == PipeEvidence::Unverified || new.pipe == PipeEvidence::Unverified {
+            return Err(Reason::Unverifiable);
+        }
+
+        if self.kind != new.kind || self.pipe != new.pipe {
             return Err(Reason::Replaced);
         }
         let (Some(o), Some(n)) = (self.object, new.object) else {
@@ -562,6 +568,52 @@ mod tests {
             m(Kind::File, 4, 5),
         );
         assert_eq!(reasons(&carry(&old, &["/r/d/f"], &new)), [Reason::Replaced]);
+    }
+
+    #[test]
+    fn a_pipe_mark_needs_the_same_precise_type() {
+        let root = |pipe| {
+            let mut b = ScanBuilder::new();
+            let id = b
+                .add_tree(b"/channel", &m(Kind::Other, 4, 5), State::Scanned)
+                .unwrap();
+            b.record_pipe(id, pipe);
+            b.root_parents.insert(
+                id,
+                [AllocId {
+                    dev: 1,
+                    ino: 1,
+                    btime: 5,
+                }]
+                .into(),
+            );
+            b.finish(vec![], ScanInfo::default())
+        };
+
+        let pipe = root(PipeEvidence::Fifo);
+        let other = root(PipeEvidence::None);
+        let incomplete = root(PipeEvidence::Unverified);
+        assert_eq!(
+            carry(&pipe, &["/channel"], &root(PipeEvidence::Fifo))
+                .kept
+                .len(),
+            1
+        );
+
+        for (old, new) in [(&pipe, &other), (&other, &pipe)] {
+            assert_eq!(reasons(&carry(old, &["/channel"], new)), [Reason::Replaced]);
+        }
+
+        for (old, new) in [
+            (&pipe, &incomplete),
+            (&incomplete, &pipe),
+            (&incomplete, &incomplete),
+        ] {
+            assert_eq!(
+                reasons(&carry(old, &["/channel"], new)),
+                [Reason::Unverifiable]
+            );
+        }
     }
 
     #[test]

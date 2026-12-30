@@ -120,6 +120,14 @@ pub struct Meta {
 }
 
 impl Meta {
+    /// A metadata observation can itself update access time.
+    pub(crate) fn agrees_except_atime(&self, other: &Meta) -> bool {
+        Meta {
+            atime: other.atime,
+            ..*self
+        } == *other
+    }
+
     /// `(dev, ino)` of the entry.
     pub fn id(&self) -> FileId {
         FileId {
@@ -386,11 +394,52 @@ pub struct Resolved {
     pub name: Option<Vec<u8>>,
 }
 
+/// Additional evidence for manual review. Only the native no-follow
+/// observation can distinguish a pipe from the other special objects.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) enum PipeEvidence {
+    #[default]
+    None,
+    Fifo,
+    /// Missing comparison fields or incompatible observations of a pipe.
+    Unverified,
+}
+
+impl PipeEvidence {
+    /// Reconcile two complete no-follow observations of the same name.
+    /// Access time does not participate in manual removal. Missing or
+    /// contrary evidence can withhold eligibility, never grant it.
+    pub(crate) fn reconcile(self, meta: &Meta, other: Self, observed: &Meta) -> Self {
+        if self == Self::None && other == Self::None {
+            return Self::None;
+        }
+
+        if self == other && meta.agrees_except_atime(observed) {
+            self
+        } else {
+            Self::Unverified
+        }
+    }
+}
+
+/// Scanner-only companion to the public root metadata. Providers without
+/// precise type evidence keep the conservative default.
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct RootEvidence {
+    pub(crate) parent_mount: Option<u64>,
+    pub(crate) pipe: PipeEvidence,
+    /// Contrary identities survive even when the root lookup ultimately
+    /// fails. They can only withhold eligibility from surviving peers.
+    pub(crate) displaced: Vec<(FileId, i64)>,
+}
+
 /// One directory entry. `name` indexes [`Listing::names`].
 #[derive(Debug, Clone, Copy)]
 pub struct RawEntry {
     name_off: u32,
     name_len: u32,
+    pub(crate) pipe: PipeEvidence,
     /// Metadata; when `error` is set only `meta.kind` (from `d_type`) is valid.
     pub meta: Meta,
     pub error: Option<FsError>,
@@ -402,19 +451,34 @@ pub struct RawEntry {
 pub struct Listing {
     names: Vec<u8>,
     entries: Vec<RawEntry>,
+    pipe_hint: bool,
+    /// As for roots, a discarded observation can still contradict a peer.
+    pub(crate) displaced: Vec<(FileId, i64)>,
 }
 
 impl Listing {
     /// Appends an entry.
     pub fn push(&mut self, name: &[u8], meta: Meta, error: Option<FsError>) {
+        self.push_observed(name, meta, error, PipeEvidence::None);
+    }
+
+    pub(crate) fn push_observed(
+        &mut self,
+        name: &[u8],
+        meta: Meta,
+        error: Option<FsError>,
+        pipe: PipeEvidence,
+    ) {
         // Names are bounded by NAME_MAX (255 bytes on APFS, 1023 UTF-8 bytes
         // at most anywhere); a listing would need 4 GiB of names to overflow.
         let name_off = u32::try_from(self.names.len()).unwrap_or(u32::MAX);
         let name_len = u32::try_from(name.len()).unwrap_or(u32::MAX);
         self.names.extend_from_slice(name);
+        self.pipe_hint |= pipe != PipeEvidence::None;
         self.entries.push(RawEntry {
             name_off,
             name_len,
+            pipe,
             meta,
             error,
         });
@@ -428,6 +492,8 @@ impl Listing {
     pub fn clear(&mut self) {
         self.names.clear();
         self.entries.clear();
+        self.displaced.clear();
+        self.pipe_hint = false;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -447,16 +513,70 @@ impl Listing {
     /// Sorts entries by name, bytewise.
     pub fn sort_by_name(&mut self) {
         let names = &self.names;
-        self.entries.sort_unstable_by(|a, b| {
-            let an = &names[a.name_off as usize..(a.name_off + a.name_len) as usize];
-            let bn = &names[b.name_off as usize..(b.name_off + b.name_len) as usize];
-            an.cmp(bn)
-        });
+
+        let name = |e: &RawEntry| {
+            let start = e.name_off as usize;
+            &names[start..start + e.name_len as usize]
+        };
+
+        self.entries.sort_unstable_by(|a, b| name(a).cmp(name(b)));
+
+        if self.pipe_hint {
+            // Directory mutation can repeat a name in different batches.
+            // Preserve the public rows, but do not offer an ambiguous pipe.
+            for group in self.entries.chunk_by_mut(|a, b| name(a) == name(b)) {
+                if group.len() > 1 && group.iter().any(|e| e.pipe != PipeEvidence::None) {
+                    for e in group {
+                        e.pipe = PipeEvidence::Unverified;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Compare with a requested root after sorting, before applying excludes.
+    pub(crate) fn reconcile_root(
+        &mut self,
+        name: &[u8],
+        root: &Meta,
+        pipe: PipeEvidence,
+        complete: bool,
+    ) -> PipeEvidence {
+        let first = self.entries.partition_point(|e| self.name(e) < name);
+        let count = self.entries[first..]
+            .iter()
+            .take_while(|e| self.name(e) == name)
+            .count();
+        let rows = &mut self.entries[first..first + count];
+
+        match rows {
+            // Absence from a complete listing contradicts the earlier
+            // lookup. An unread part of a directory proves no such thing.
+            [] if complete && pipe == PipeEvidence::Fifo => PipeEvidence::Unverified,
+            [] => pipe,
+            [entry] => {
+                entry.pipe = pipe.reconcile(root, entry.pipe, &entry.meta);
+                entry.pipe
+            }
+            // Multiple generic rows can also contradict a requested pipe.
+            _ if pipe != PipeEvidence::None
+                || rows.iter().any(|r| r.pipe != PipeEvidence::None) =>
+            {
+                for row in rows {
+                    row.pipe = PipeEvidence::Unverified;
+                }
+
+                PipeEvidence::Unverified
+            }
+            _ => PipeEvidence::None,
+        }
     }
 
     /// Bytes held (for memory accounting).
     pub fn heap_bytes(&self) -> usize {
-        self.names.capacity() + self.entries.capacity() * std::mem::size_of::<RawEntry>()
+        self.names.capacity()
+            + self.entries.capacity() * std::mem::size_of::<RawEntry>()
+            + self.displaced.capacity() * std::mem::size_of::<(FileId, i64)>()
     }
 }
 
@@ -482,6 +602,21 @@ pub trait Provider: Send + Sync + 'static {
     /// Also retain the enclosing mount when resolution observed it.
     fn resolve_root_with_mount(&self, path: &Path) -> Result<(Resolved, Option<u64>), FsError> {
         self.resolve_root(path).map(|root| (root, None))
+    }
+
+    /// Preserve evidence from the same no-follow lookup. Default providers
+    /// cannot promote a generic special entry to a named pipe. A provider
+    /// that reads a directory for a scan-only check must poll `stale`.
+    #[doc(hidden)]
+    fn resolve_root_for_scan(
+        &self,
+        path: &Path,
+        _stale: &dyn Fn() -> bool,
+        evidence: &mut RootEvidence,
+    ) -> Result<Resolved, FsError> {
+        let (root, parent_mount) = self.resolve_root_with_mount(path)?;
+        evidence.parent_mount = parent_mount;
+        Ok(root)
     }
 
     /// `lstat` without following a final symbolic link.
@@ -512,6 +647,15 @@ impl<P: Provider> Provider for std::sync::Arc<P> {
 
     fn resolve_root_with_mount(&self, path: &Path) -> Result<(Resolved, Option<u64>), FsError> {
         (**self).resolve_root_with_mount(path)
+    }
+
+    fn resolve_root_for_scan(
+        &self,
+        path: &Path,
+        stale: &dyn Fn() -> bool,
+        evidence: &mut RootEvidence,
+    ) -> Result<Resolved, FsError> {
+        (**self).resolve_root_for_scan(path, stale, evidence)
     }
 
     fn lstat(&self, path: &Path) -> Result<Meta, FsError> {
@@ -684,6 +828,58 @@ mod tests {
         assert!(!other.is_empty());
         assert!(!other.contains("(os error"), "{other}");
         assert!(other.starts_with(|c: char| !c.is_uppercase()), "{other}");
+    }
+
+    #[test]
+    fn repeated_pipe_observations_must_agree() {
+        use PipeEvidence::{Fifo, Unverified};
+
+        let pipe = Meta {
+            kind: Kind::Other,
+            dev: 2,
+            ino: 3,
+            nlink: 1,
+            btime: 4,
+            ..Meta::default()
+        };
+
+        assert_eq!(
+            Fifo.reconcile(&pipe, Fifo, &Meta { atime: 9, ..pipe }),
+            Fifo
+        );
+
+        for other in [
+            Meta { nlink: 2, ..pipe },
+            Meta { mode: 1, ..pipe },
+            Meta { mtime: 2, ..pipe },
+            Meta { ctime: 3, ..pipe },
+            Meta { size: 4, ..pipe },
+            Meta { ino: 5, ..pipe },
+        ] {
+            assert_eq!(Fifo.reconcile(&pipe, Fifo, &other), Unverified);
+        }
+
+        let mut listing = Listing::default();
+        listing.push_observed(b"p", pipe, None, Fifo);
+        listing.push_observed(b"q", pipe, None, Fifo);
+        listing.push(b"p", pipe, None);
+        listing.sort_by_name();
+        assert_eq!(listing.len(), 3);
+        assert_eq!(listing.entries()[0].pipe, Unverified);
+        assert_eq!(listing.entries()[1].pipe, Unverified);
+        assert_eq!(listing.entries()[2].pipe, Fifo);
+
+        listing.clear();
+        assert_eq!(listing.reconcile_root(b"p", &pipe, Fifo, false), Fifo);
+        assert_eq!(listing.reconcile_root(b"p", &pipe, Fifo, true), Unverified);
+
+        for _ in 0..2 {
+            listing.push(b"p", pipe, None);
+        }
+
+        listing.sort_by_name();
+        assert_eq!(listing.reconcile_root(b"p", &pipe, Fifo, true), Unverified);
+        assert!(listing.entries().iter().all(|r| r.pipe == Unverified));
     }
 
     #[test]

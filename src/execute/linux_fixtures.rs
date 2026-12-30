@@ -20,7 +20,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -97,8 +97,8 @@ fn names(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Re-executes this test binary for the single case `name` with a cleared
-/// environment and returns its log, with `redact` replaced.
-fn child(name: &str, cwd: &Path, env: &[(&str, &OsStr)], redact: &Path) -> String {
+/// environment. The supervisor checks the sentinels before the exit status.
+fn child(name: &str, cwd: &Path, env: &[(&str, &OsStr)]) -> std::process::Output {
     let exe = std::env::current_exe().unwrap();
     let mut cmd = Command::new(exe);
     cmd.env_clear()
@@ -110,7 +110,11 @@ fn child(name: &str, cwd: &Path, env: &[(&str, &OsStr)], redact: &Path) -> Strin
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let output = cmd.output().unwrap();
+
+    cmd.output().unwrap()
+}
+
+fn checked_log(output: std::process::Output, redact: &Path) -> String {
     let log = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -163,10 +167,10 @@ fn supervise(name: &str, body: fn(&Path)) {
     fs::write(&control, b"untouched").unwrap();
     let original = snapshot(&control);
     let listing = names(lab.path());
-    let log = child(name, &wd, &[(PARENT, parent.as_os_str())], lab.path());
+    let output = child(name, &wd, &[(PARENT, parent.as_os_str())]);
     assert_eq!(snapshot(&control), original);
     assert_eq!(names(lab.path()), listing);
-    println!("{log}");
+    println!("{}", checked_log(output, lab.path()));
 }
 
 fn scan(paths: &[&Path], workers: usize) -> Arc<ScanResult> {
@@ -538,18 +542,18 @@ fn permission_and_unsupported_object() {
     supervise(
         "execute::linux_fixtures::permission_and_unsupported_object",
         |base| {
-            let pipe = base.join("pipe");
-            fifo(&pipe);
+            let second = base.join("second-socket");
+            place_socket(&second);
             let sock = base.join("sock");
             let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
             let s = scan(&[base], 1);
-            let b = blocked(&s, &[&pipe, &sock]);
+            let b = blocked(&s, &[&second, &sock]);
             assert_eq!(b.groups.len(), 2);
             for g in &b.groups {
                 assert_eq!(g.findings[0].error, Error::Unsupported);
             }
             assert!(b.remaining.is_empty());
-            assert!(pipe.try_exists().unwrap() && sock.try_exists().unwrap());
+            assert!(second.try_exists().unwrap() && sock.try_exists().unwrap());
 
             // The kernel refuses an unlink in a directory without write
             // permission. Preserve that name and continue to the next root.
@@ -807,6 +811,8 @@ const UI_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
 
 #[path = "../../tests/support/continuation.rs"]
 mod continuation;
+#[path = "../../tests/support/pipes.rs"]
+mod pipes;
 
 #[test]
 fn permission_denial_boundaries() {
@@ -940,79 +946,30 @@ fn interactive_changed_ancestor() {
     );
 }
 
+fn place_socket(path: &Path) {
+    let name = Path::new("socket");
+    drop(std::os::unix::net::UnixListener::bind(name).unwrap());
+    fs::rename(name, path).unwrap();
+}
+
 #[test]
 fn interactive_review_remaining() {
     supervise(
         "execute::linux_fixtures::interactive_review_remaining",
-        |home| {
-            use ratatui::crossterm::event::KeyCode;
-            let blocked = home.join("git-shadow");
-            let nested = blocked.join("nested");
-            let pipe = nested.join("pipe");
-            let hidden = blocked.join(".hidden");
-            let other = home.join("git-shadow-copy");
-            let target = other.join("output");
-            let sentinel = home.join("unselected");
-            fs::create_dir_all(&nested).unwrap();
-            fs::create_dir(&other).unwrap();
-            fifo(&pipe);
-            for p in [&hidden, &target, &sentinel] {
-                fs::write(p, b"original").unwrap();
-            }
-            let survivors = [&blocked, &nested, &pipe, &hidden, &sentinel];
-            let identity = |p: &Path| {
-                let m = fs::symlink_metadata(p).unwrap();
-                (m.dev(), m.ino())
-            };
-            let original = survivors.map(|p| identity(p));
-            let mut t = explorer(home);
-            let before = t.app().result().unwrap().identity().clone();
-            for p in [&blocked, &nested, &hidden, &other] {
-                mark(&mut t, p);
-            }
-            t.chars("W");
-            assert!(t.pump_until(UI_WAIT, |a| a.sweep_blocked()));
-            let screen = t.render();
-            assert!(
-                screen.contains("1 blocked · 1 remaining") && screen.contains("nested/pipe"),
-                "{screen}"
-            );
-            t.chars("s");
-            assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
-            let screen = t.render();
-            assert!(
-                screen.contains("2 entries · 1 root")
-                    && screen.contains("Skipped groups")
-                    && screen.contains("Skipped folder")
-                    && !screen.contains("Selected folder"),
-                "{screen}"
-            );
-            assert_eq!(fs::read(&target).unwrap(), b"original");
-            confirm(&mut t);
-            assert!(t.pump_until(UI_WAIT, |a| a.sweep_refreshed()));
-            assert!(t.settle());
-            let screen = t.render();
-            assert!(
-                screen.contains("2 confirmed removed")
-                    && screen.contains("git-shadow-copy/output")
-                    && screen.contains("Skipped groups")
-                    && screen.contains("Skipped folder")
-                    && screen.contains("nested/pipe"),
-                "{screen}"
-            );
-            gone(&other);
-            assert_eq!(original, survivors.map(|p| identity(p)));
-            assert!(!fs::symlink_metadata(&pipe).unwrap().is_file());
-            for p in [&hidden, &sentinel] {
-                assert_eq!(fs::read(p).unwrap(), b"original");
-            }
-            assert_ne!(t.app().result().unwrap().identity(), &before);
-            assert!(t.app().selection.set.is_empty());
-            t.key(KeyCode::Esc);
-            t.chars("V");
-            assert!(t.render().contains("Skipped groups"));
+        |base| {
+            pipes::bounded(base, |base| pipes::remaining(base, explorer, place_socket));
         },
     );
+}
+
+#[test]
+fn named_pipes() {
+    supervise("execute::linux_fixtures::named_pipes", |base| {
+        pipes::bounded(base, |base| {
+            pipes::interactive(base, explorer);
+            pipes::bindings(base, |paths| scan(paths, 2), place_socket);
+        });
+    });
 }
 
 /// The explorer workflow end to end: overlapping marks (a folder and its
@@ -1296,7 +1253,9 @@ fn supervise_fixtures(name: &str, kit: bool, body: fn(&MountLab)) {
     if let Some(socket) = control.as_deref() {
         env.push((CHANGE, socket));
     }
-    let log = child(name, &lab, &env, &m.dir);
+
+    let output = child(name, &lab, &env);
+
     for (p, s) in &sentinels {
         assert_eq!(&snapshot(p), s, "{}", p.display());
     }
@@ -1307,7 +1266,8 @@ fn supervise_fixtures(name: &str, kit: bool, body: fn(&MountLab)) {
     for p in m.grants().into_iter().chain(m.sentinels()) {
         assert!(fs::symlink_metadata(&p).is_err(), "{}", p.display());
     }
-    println!("{log}");
+
+    println!("{}", checked_log(output, &m.dir));
 }
 
 /// Mount boundaries on Linux: an item inside a separate ext4 mount is
@@ -1901,6 +1861,8 @@ fn mount_identity_transition() {
         ] {
             fs::write(src.join(name), name).unwrap();
         }
+
+        fifo(&src.join("first/pipe"));
         let upper = alias.join("upper");
         success(&home, request(&scan(&[&upper], 1), &[&upper]).unwrap());
         gone(&src.join("upper"));
@@ -1916,6 +1878,9 @@ fn mount_identity_transition() {
         let first_listed = request(&s, &[&listed]).unwrap();
         let first_direct = request(&file, &[&direct]).unwrap();
         let first_tree = request(&scan(&[&tree], 1), &[&tree]).unwrap();
+        let pipe = first.join("pipe");
+        let listed_pipe = request(&s, &[&pipe]).unwrap();
+        let direct_pipe = request(&scan(&[&pipe], 1), &[&pipe]).unwrap();
         let linux = Linux::new().unwrap();
         let (before, top) = linux.lstat_with_mount(&first).unwrap();
         assert_eq!(top, Some(observed_mount(&s, &listed)));
@@ -1965,9 +1930,18 @@ fn mount_identity_transition() {
         let (after, lower) = linux.lstat_with_mount(&first).unwrap();
         assert_eq!(before, after);
         assert_ne!(top.unwrap(), lower.unwrap());
-        for request in [first_listed, first_direct, first_tree] {
+
+        for request in [
+            first_listed,
+            first_direct,
+            first_tree,
+            listed_pipe,
+            direct_pipe,
+        ] {
             refused(&home, request, Error::MountChanged);
         }
+
+        assert!(fs::symlink_metadata(&pipe).unwrap().file_type().is_fifo());
         let invalidated = dispatch_with(watching, unchanged, &CancelToken::new(), |_| {});
         assert_eq!(invalidated.stopped.unwrap().1.error, Error::MountChanged);
         assert!(invalidated.attempts().is_empty());

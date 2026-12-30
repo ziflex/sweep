@@ -13,8 +13,8 @@
 
 use super::result::{ScanInfo, ScanResult};
 use super::{AllocId, Issue, NodeId, RootConflict, RootRecord, State};
-use crate::platform::{Kind, Meta, Resolved};
-use std::collections::HashMap;
+use crate::platform::{FileId, Kind, Meta, PipeEvidence, Resolved};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 pub(crate) const NONE: u32 = u32::MAX;
@@ -31,6 +31,11 @@ pub(crate) const F_MODE_MISSING: u8 = 1 << 4;
 pub(crate) const F_PARENT_NO_WRITE_BITS: u8 = 1 << 5;
 /// A second sighting stays uncharged even if its coverage becomes incomplete.
 const F_DIRECTORY_ALIAS: u8 = 1 << 6;
+const F_PIPE_UNVERIFIED: u8 = 1 << 7;
+
+/// Bit 3 of kind_state refines Other without changing the public kind.
+const FIFO: u8 = 1 << 3;
+const _: () = assert!((Kind::Other as u8) < FIFO);
 
 /// One entry. Field order minimises padding; size is pinned below.
 #[derive(Debug, Clone, Copy)]
@@ -53,7 +58,7 @@ pub(crate) struct NodeRecord {
     pub name_len: u16,
     pub dev: u16,
     pub mode: u16,
-    /// Kind in the low nibble, [`State`] in the high nibble.
+    /// Kind and FIFO bit in the low nibble, [`State`] in the high nibble.
     pub kind_state: u8,
     pub flags: u8,
 }
@@ -61,7 +66,21 @@ pub(crate) struct NodeRecord {
 impl NodeRecord {
     #[inline]
     pub fn kind(&self) -> Kind {
-        Kind::from_u8(self.kind_state & 0x0f)
+        Kind::from_u8(self.kind_state & (FIFO - 1))
+    }
+
+    pub fn pipe(&self) -> PipeEvidence {
+        if self.flags & F_PIPE_UNVERIFIED != 0 {
+            PipeEvidence::Unverified
+        } else if self.kind_state & FIFO != 0 {
+            PipeEvidence::Fifo
+        } else {
+            PipeEvidence::None
+        }
+    }
+
+    pub fn invalidate_pipe(&mut self) {
+        self.flags |= F_PIPE_UNVERIFIED;
     }
 
     #[inline]
@@ -126,6 +145,13 @@ pub struct ScanBuilder {
     /// more than one device was interned). Lets a scan without any skip
     /// that work.
     pub(crate) boundary_hint: bool,
+    /// Only scans with a pipe observation need to check its allocation peers.
+    pub(crate) pipe_hint: bool,
+    /// Conflicting observations lost to root coalescence or reader fallback.
+    /// Neither these nor excluded placeholders add paths to the public group.
+    pub(crate) displaced: HashSet<(FileId, i64)>,
+    /// Excluded names also represented by separately requested roots.
+    pub(crate) pipe_placeholders: HashSet<NodeId>,
 }
 
 impl ScanBuilder {
@@ -240,6 +266,21 @@ impl ScanBuilder {
         let id = self.push(NONE, path, Some(meta), meta.kind, state)?;
         self.trees.push(id);
         Ok(id)
+    }
+
+    pub(crate) fn record_pipe(&mut self, id: NodeId, pipe: PipeEvidence) {
+        self.pipe_hint |= pipe != PipeEvidence::None;
+        let record = &mut self.nodes[id.index()];
+
+        match pipe {
+            PipeEvidence::None => {}
+            PipeEvidence::Fifo
+                if record.kind() == Kind::Other && record.flags & F_HAS_META != 0 =>
+            {
+                record.kind_state |= FIFO;
+            }
+            _ => record.invalidate_pipe(),
+        }
     }
 
     pub(crate) fn record_root_parent_mode(&mut self, root: NodeId, mode: u16) {

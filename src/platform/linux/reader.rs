@@ -253,16 +253,20 @@ impl<S: Source> Reader<S> {
             let observed = src
                 .stat(name)
                 .map_err(|e| FsError::os(SysOp::Lstat, e.raw_os_error()))
-                .and_then(|r| Ok((statx::meta_of(&r)?, r.automount_trigger())));
+                .and_then(|r| {
+                    let (meta, mount, pipe) = r.for_scan(&mut out.displaced)?;
+                    Ok((meta, mount, r.automount_trigger(), pipe))
+                });
+
             match observed {
-                Ok(((mut meta, mnt_id), trigger)) => {
+                Ok((mut meta, mnt_id, trigger, pipe)) => {
                     // An automount or referral point belongs to the
                     // filesystem it would mount, even before it is mounted
                     // (same mount ID): a boundary, never entered unasked.
                     meta.mount_point = mnt_id != *dir_mnt_id || trigger;
-                    out.push(bytes, meta, None);
+                    out.push_observed(bytes, meta, None, pipe);
                 }
-                // Only the kind from d_type survives a failed examination:
+                // Only the kind from d_type survives in a failed public row:
                 // no identity, no size.
                 Err(e) => out.push(
                     bytes,
@@ -477,6 +481,88 @@ mod tests {
         assert_eq!(r.read_batch(&mut out, 256), Ok(false));
         assert_eq!(r.src.fill_calls, 2, "no getdents64 after the end");
         assert_eq!(names(&out), ["a"]);
+    }
+
+    #[test]
+    fn pipe_evidence_never_comes_from_a_listing_hint() {
+        use crate::platform::PipeEvidence;
+
+        let src = Fake {
+            fills: VecDeque::from([Ok(vec![
+                (b"fifo".to_vec(), Kind::Other),
+                (b"file.c".to_vec(), Kind::File),
+                (b"failed".to_vec(), Kind::Other),
+            ])]),
+            stats: HashMap::from([
+                (b"file.c".to_vec(), Ok(record(Kind::Other, 7))),
+                (b"failed".to_vec(), Err(Errno::IO)),
+            ]),
+            ..Fake::default()
+        };
+        let (out, err, _) = drain(src, 1);
+        assert!(err.is_none());
+        let e = out.entries();
+        assert_eq!(
+            (e[0].meta.kind, e[0].pipe),
+            (Kind::File, PipeEvidence::None)
+        );
+        assert_eq!(
+            (e[1].meta.kind, e[1].pipe),
+            (Kind::Other, PipeEvidence::Fifo)
+        );
+        assert_eq!(
+            (e[2].meta.kind, e[2].pipe),
+            (Kind::Other, PipeEvidence::None)
+        );
+        assert!(e[2].error.is_some());
+    }
+
+    #[test]
+    fn failed_fifo_record_retains_only_the_returned_private_identity() {
+        use crate::platform::PipeEvidence;
+        use rustix::fs::StatxFlags;
+
+        for missing in [
+            StatxFlags::empty(),
+            StatxFlags::BTIME,
+            StatxFlags::INO,
+            StatxFlags::TYPE,
+        ] {
+            let peer = record(Kind::Other, 42);
+            let mut partial = peer;
+            partial.nlink = 2;
+            partial.mask &= !(StatxFlags::BLOCKS | missing).bits();
+
+            let src = Fake {
+                fills: [Ok(files(["p", "q", "z"].map(String::from)))].into(),
+                stats: HashMap::from([
+                    (b"p".to_vec(), Ok(partial)),
+                    (b"q".to_vec(), Ok(peer)),
+                    (b"z".to_vec(), Ok(record(Kind::Other, 43))),
+                ]),
+                ..Fake::default()
+            };
+            let (out, err, _) = drain(src, 1);
+            assert_eq!(err, None);
+            let rows = out.entries();
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0].error.unwrap().errno, libc::ENOTSUP);
+            assert_eq!(rows[0].meta.ino, 0);
+            assert_eq!(rows[0].meta.kind, Kind::File);
+            assert_eq!(rows[1].pipe, PipeEvidence::Fifo);
+            assert_eq!(rows[2].pipe, PipeEvidence::Fifo);
+            let m = rows[1].meta;
+            assert_eq!(m.nlink, 1);
+
+            if missing.is_empty() || missing == StatxFlags::BTIME {
+                assert_eq!(
+                    out.displaced,
+                    [(m.id(), if missing.is_empty() { m.btime } else { 0 })]
+                );
+            } else {
+                assert!(out.displaced.is_empty());
+            }
+        }
     }
 
     /// A failed examination keeps only the listed kind.

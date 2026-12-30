@@ -5,8 +5,8 @@ use super::builder::{
     NONE, NodeRecord, ScanBuilder, name_of, path_bytes_of, path_of,
 };
 use super::{Issue, NodeId, RootConflict, RootRecord, RootStatus, State, Stats};
-use crate::platform::{FileId, Kind};
-use std::collections::HashMap;
+use crate::platform::{FileId, Kind, PipeEvidence};
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::num::NonZeroU64;
 use std::os::unix::ffi::OsStrExt;
@@ -232,6 +232,7 @@ fn is_boundary_below(parent: Option<&NodeRecord>, r: &NodeRecord) -> bool {
 
 /// Internal form of the allocation key (device as an index into `devs`).
 type AllocKey = (u16, u64, i64);
+type AllocationPosition = (u16, u64, i64, u32);
 
 /// The one definition of allocation identity over stored records: `None`
 /// for directories, entries without metadata and policy-skipped entries
@@ -275,6 +276,9 @@ impl ScanResult {
             root_parents,
             root_parent_epochs,
             boundary_hint,
+            pipe_hint,
+            displaced,
+            pipe_placeholders,
             ..
         } = b;
         // Boundaries need a mount flag, an `other_filesystem` entry or a
@@ -311,12 +315,32 @@ impl ScanResult {
         // Flat 24-byte tuples (a nested key tuple would pad to 32 and slow
         // the sort); the link count is read from the node, which the first
         // sighting touches anyway.
-        let mut ids: Vec<(u16, u64, i64, u32)> = Vec::new();
+        let mut ids: Vec<AllocationPosition> = Vec::new();
+        let mut skipped_peers = false;
+
         for (pos, &n) in order.iter().enumerate() {
             let r = &mut nodes[n as usize];
             r.flags &= !F_COUNTED;
 
+            // A discarded observation cannot contribute a path. It can
+            // still refute the evidence on the only surviving name, even
+            // if its birth time was unavailable.
+            if !displaced.is_empty() && r.flags & F_HAS_META != 0 && r.kind() != Kind::Dir {
+                let id = FileId {
+                    dev: devs[r.dev as usize],
+                    ino: r.ino,
+                };
+                if displaced.contains(&(id, r.btime)) || displaced.contains(&(id, 0)) {
+                    r.invalidate_pipe();
+                }
+            }
+
             if !r.contributes() {
+                if pipe_hint && r.kind() != Kind::Dir && r.flags & F_HAS_META != 0 {
+                    ids.push((r.dev, r.ino, r.btime, pos as u32));
+                    skipped_peers = true;
+                }
+
                 continue;
             }
             match alloc_key(r) {
@@ -325,6 +349,15 @@ impl ScanResult {
             }
         }
         ids.sort_unstable();
+
+        if pipe_hint {
+            check_pipe_peers(&mut nodes, &order, &ids, &pipe_placeholders);
+
+            if skipped_peers {
+                ids.retain(|p| nodes[order[p.3 as usize] as usize].contributes());
+            }
+        }
+
         let mut links: Vec<LinkRecord> = Vec::new();
         let mut weak_peers = Vec::new();
         let mut i = 0;
@@ -814,6 +847,66 @@ impl ScanResult {
     }
 }
 
+// The sorted observations include skipped entries for this check alone.
+// A distinct excluded name still requires a link. Matching placeholders
+// corroborate a separately seeded root. A mount can be an alias.
+fn check_pipe_peers(
+    nodes: &mut [NodeRecord],
+    order: &[u32],
+    ids: &[AllocationPosition],
+    placeholders: &HashSet<NodeId>,
+) {
+    for inode in ids.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        if inode.len() < 2 {
+            continue;
+        }
+
+        let weak = inode.iter().any(|id| id.2 == 0);
+
+        for peers in inode.chunk_by(|a, b| a.2 == b.2) {
+            let indices = peers.iter().map(|p| order[p.3 as usize] as usize);
+
+            if !indices
+                .clone()
+                .any(|i| nodes[i].pipe() != PipeEvidence::None)
+            {
+                continue;
+            }
+
+            let first = &nodes[order[peers[0].3 as usize] as usize];
+            let paths = indices
+                .clone()
+                .filter(|&i| {
+                    let n = &nodes[i];
+                    n.contributes()
+                        || (n.state() == State::Excluded
+                            && !is_fs_boundary(nodes, n)
+                            && !placeholders.contains(&NodeId(i as u32)))
+                })
+                .count();
+            let consistent = !weak
+                && paths <= first.nlink as usize
+                && indices.clone().all(|i| {
+                    let n = &nodes[i];
+                    n.pipe() == PipeEvidence::Fifo
+                        && n.flags & F_MODE_MISSING == 0
+                        && n.nlink == first.nlink
+                        && n.ctime == first.ctime
+                        && n.mtime == first.mtime
+                        && n.mode == first.mode
+                        && n.logical == first.logical
+                        && n.allocated == first.allocated
+                });
+
+            if !consistent {
+                for i in indices {
+                    nodes[i].invalidate_pipe();
+                }
+            }
+        }
+    }
+}
+
 fn self_stats(r: &NodeRecord, (warnings, errors): (u64, u64)) -> Stats {
     let st = r.state();
     let mut s = Stats {
@@ -1029,6 +1122,11 @@ impl<'a> Node<'a> {
     /// Creation time. Zero can also mean unavailable.
     pub fn btime_ns(&self) -> i64 {
         self.rec().btime
+    }
+
+    /// No-follow evidence used only when the exact namespace type matters.
+    pub(crate) fn pipe(&self) -> PipeEvidence {
+        self.rec().pipe()
     }
 
     /// Per-observation evidence, deliberately outside the allocation key.

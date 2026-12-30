@@ -2,7 +2,10 @@
 //! write boundary. Neither supervisor nor child accepts a target argument.
 #![allow(clippy::disallowed_methods)]
 use super::*;
-use crate::platform::darwin::{Backend as Reader, Darwin, removal::Native};
+use crate::platform::darwin::{
+    Backend as Reader, Darwin,
+    removal::{Native, fifo},
+};
 use crate::scanner::{Engine, ScanOptions};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -24,6 +27,23 @@ const PROFILE: &str = r#"
 "#;
 
 fn supervise(name: &str, body: fn(&Path)) {
+    supervise_with(name, |_| {}, body);
+}
+
+// The child has no socket creation entitlement. The supervisor can leave
+// closed socket names inside the disposable grant before confinement.
+fn sockets(writable: &Path) {
+    for reader in [Reader::Bulk, Reader::Fstatat] {
+        let name = writable.join(format!("{reader:?}.socket"));
+        drop(std::os::unix::net::UnixListener::bind(name).unwrap());
+    }
+}
+
+fn place_socket(reader: Reader, path: &Path) {
+    fs::rename(format!("{reader:?}.socket"), path).unwrap();
+}
+
+fn supervise_with(name: &str, setup: fn(&Path), body: fn(&Path)) {
     if std::env::var_os("SWEEP_FIXTURE_CHILD").is_some() {
         let wd = std::env::current_dir().unwrap();
         assert_eq!(wd.file_name().unwrap(), "writable");
@@ -50,6 +70,7 @@ fn supervise(name: &str, body: fn(&Path)) {
         .unwrap();
     let wd = lab.path().join("writable");
     fs::create_dir(&wd).unwrap();
+    setup(&wd);
     let control = lab.path().join("outside");
     fs::write(&control, b"untouched").unwrap();
     let original = fs::symlink_metadata(&control).unwrap();
@@ -770,28 +791,35 @@ fn changes_protection_and_interruption() {
 
 #[test]
 fn permission_and_unsupported_object() {
-    supervise(
+    supervise_with(
         "execute::fixtures::permission_and_unsupported_object",
+        sockets,
         |base| {
-            let pipe = base.join("pipe");
-            crate::platform::darwin::removal::fifo(&pipe);
-            let s = scan(&[base], Reader::Bulk, 1);
-            let entries = s.entry_points();
-            let id = entries.find(pipe.as_os_str().as_bytes()).unwrap();
-            let marks = Selection::capture(&s, 1, &[id].into());
-            let result = Request::prepare_with(
-                s.clone(),
-                marks,
-                Protection::Darwin,
-                &CancelToken::new(),
-                |_| {},
-            );
-            let Ok(Preparation::Blocked(blocked)) = result else {
-                panic!("FIFO approved: {result:?}")
-            };
-            assert_eq!(blocked.groups[0].findings[0].error, Error::Unsupported);
-            assert!(blocked.remaining.is_empty());
-            assert!(pipe.try_exists().unwrap());
+            for reader in [Reader::Bulk, Reader::Fstatat] {
+                let socket = base.join(format!("{reader:?}"));
+                place_socket(reader, &socket);
+                let s = scan(&[base], reader, 1);
+                let id = s
+                    .entry_points()
+                    .find(socket.as_os_str().as_bytes())
+                    .unwrap();
+                let marks = Selection::capture(&s, 1, &[id].into());
+                let result = Request::prepare_with(
+                    s.clone(),
+                    marks,
+                    Protection::Darwin,
+                    &CancelToken::new(),
+                    |_| {},
+                );
+
+                let Ok(Preparation::Blocked(blocked)) = result else {
+                    panic!("socket approved: {result:?}")
+                };
+
+                assert_eq!(blocked.groups[0].findings[0].error, Error::Unsupported);
+                assert!(blocked.remaining.is_empty());
+                assert!(socket.try_exists().unwrap());
+            }
 
             let a = base.join("a");
             let locked = base.join("locked");
@@ -1144,17 +1172,21 @@ fn explorer(home: &Path, reader: Reader) -> crate::tui::Harness {
 }
 
 fn explorer_for(scope: &Path, home: &Path, reader: Reader) -> crate::tui::Harness {
-    let rt = explorer_runtime(scope, home, reader);
+    explorer_roots(vec![scope.to_owned()], home, reader)
+}
+
+fn explorer_roots(paths: Vec<PathBuf>, home: &Path, reader: Reader) -> crate::tui::Harness {
+    let rt = explorer_runtime(paths, home, reader);
     let mut t = crate::tui::Harness::with_runtime(rt, 120, 24);
     assert!(t.settle());
     t
 }
 
-fn explorer_runtime(scope: &Path, home: &Path, reader: Reader) -> crate::tui::Runtime {
+fn explorer_runtime(paths: Vec<PathBuf>, home: &Path, reader: Reader) -> crate::tui::Runtime {
     use crate::tui::{Config, DriverEnv, Runtime, ScanRequest, Scope, state::Measure};
     let cfg = Config {
         request: ScanRequest {
-            scope: Scope::Paths(vec![scope.to_owned()]),
+            scope: Scope::Paths(paths),
             exclude: Default::default(),
             exclude_raw: Vec::new(),
             cross_devices: false,
@@ -1212,6 +1244,8 @@ const UI_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
 
 #[path = "../../tests/support/continuation.rs"]
 mod continuation;
+#[path = "../../tests/support/pipes.rs"]
+mod pipes;
 #[path = "../../tests/support/darwin_temp.rs"]
 mod temporary;
 
@@ -1337,77 +1371,209 @@ fn interactive_changed_ancestor() {
 
 #[test]
 fn interactive_review_remaining() {
-    supervise("execute::fixtures::interactive_review_remaining", |base| {
-        use ratatui::crossterm::event::KeyCode;
-        for reader in [Reader::Bulk, Reader::Fstatat] {
-            let tmp = tempfile::tempdir_in(base).unwrap();
-            let home = tmp.path();
-            let blocked = home.join("git-shadow");
-            let nested = blocked.join("nested");
-            let pipe = nested.join("pipe");
-            let hidden = blocked.join(".hidden");
-            let other = home.join("git-shadow-copy");
-            let target = other.join("output");
-            let sentinel = home.join("unselected");
-            fs::create_dir_all(&nested).unwrap();
-            fs::create_dir(&other).unwrap();
-            crate::platform::darwin::removal::fifo(&pipe);
-            for p in [&hidden, &target, &sentinel] {
-                fs::write(p, b"original").unwrap();
-            }
-            let survivors = [&blocked, &nested, &pipe, &hidden, &sentinel];
-            let identity = |p: &Path| {
-                let m = fs::symlink_metadata(p).unwrap();
-                (m.dev(), m.ino())
-            };
-            let original = survivors.map(|p| identity(p));
-            let mut t = explorer(home, reader);
-            let before = t.app().result().unwrap().identity().clone();
-            for p in [&blocked, &nested, &hidden, &other] {
-                mark(&mut t, p);
-            }
-            t.chars("W");
-            assert!(t.pump_until(UI_WAIT, |a| a.sweep_blocked()));
-            let screen = t.render();
-            assert!(
-                screen.contains("1 blocked · 1 remaining") && screen.contains("nested/pipe"),
-                "{screen}"
-            );
-            t.chars("s");
-            assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
-            let screen = t.render();
-            assert!(
-                screen.contains("2 entries · 1 root")
-                    && screen.contains("Skipped groups")
-                    && screen.contains("Skipped folder")
-                    && !screen.contains("Selected folder"),
-                "{screen}"
-            );
-            assert_eq!(fs::read(&target).unwrap(), b"original");
-            confirm(&mut t);
-            assert!(t.pump_until(UI_WAIT, |a| a.sweep_refreshed()));
-            assert!(t.settle());
-            let screen = t.render();
-            assert!(
-                screen.contains("2 confirmed removed")
-                    && screen.contains("git-shadow-copy/output")
-                    && screen.contains("Skipped groups")
-                    && screen.contains("Skipped folder")
-                    && screen.contains("nested/pipe"),
-                "{screen}"
-            );
-            assert!(!other.try_exists().unwrap());
-            assert_eq!(original, survivors.map(|p| identity(p)));
-            assert!(!fs::symlink_metadata(&pipe).unwrap().is_file());
-            for p in [&hidden, &sentinel] {
-                assert_eq!(fs::read(p).unwrap(), b"original");
-            }
-            assert_ne!(t.app().result().unwrap().identity(), &before);
-            assert!(t.app().selection.set.is_empty());
-            t.key(KeyCode::Esc);
-            t.chars("V");
-            assert!(t.render().contains("Skipped groups"));
+    supervise_with(
+        "execute::fixtures::interactive_review_remaining",
+        sockets,
+        |base| {
+            pipes::bounded(base, |base| {
+                for reader in [Reader::Bulk, Reader::Fstatat] {
+                    pipes::remaining(
+                        base,
+                        |home| explorer(home, reader),
+                        |p| place_socket(reader, p),
+                    );
+                }
+            });
+        },
+    );
+}
+
+fn named_pipe_without_parent_listing(base: &Path, reader: Reader) {
+    use crate::report;
+    use crate::storage::RootStatus;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = tempfile::tempdir_in(base).unwrap();
+    let home = tmp.path();
+    let dir = home.join("output");
+    fs::create_dir(&dir).unwrap();
+    let pipe = dir.join("pipe");
+    let peer = dir.join("peer");
+    fifo(&pipe);
+    fs::hard_link(&pipe, &peer).unwrap();
+    let ino = fs::symlink_metadata(&pipe).unwrap().ino();
+
+    // Search and write are allowed. Knowing a name suffices for stat,
+    // but the scan cannot verify its spelling by reading the parent.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o311)).unwrap();
+    let denied = fs::read_dir(&dir).unwrap_err();
+    let engine = Engine::new(Darwin::new(reader), 2);
+    let resolved = engine
+        .resolve(std::slice::from_ref(&pipe), &CancelToken::new())
+        .unwrap();
+    let mut t = explorer_for(&pipe, home, reader);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
+    let public = resolved[0].as_ref().unwrap();
+    assert_eq!(public.name.as_deref(), Some(b"pipe".as_slice()));
+    assert_eq!(public.meta.kind, Kind::Other);
+    assert_eq!(public.meta.nlink, 2);
+    assert_eq!(public.meta.ino, ino);
+
+    let scan = t.app().result().unwrap().clone();
+    let root = &scan.roots()[0];
+    assert_eq!(root.status, RootStatus::Scanned);
+    assert_eq!(
+        scan.node(root.node.unwrap()).pipe(),
+        PipeEvidence::Unverified
+    );
+    let report = report::build_scan(
+        &scan,
+        report::Options::default(),
+        &report::Meta::new("test", std::time::UNIX_EPOCH),
+    );
+    let entry = report.roots[0].entry.as_ref().unwrap();
+    assert_eq!(entry.kind, "other");
+    assert_eq!(entry.nlink, 2);
+
+    // Restoring permissions cannot upgrade evidence during preview.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    t.rt.fixture_sweep(crate::execute::Native::fixture(
+        Protection::Darwin,
+        move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+            Err(Error::Internal)
+        },
+    ));
+    t.chars("1");
+    assert_eq!(t.app().highlighted(), root.node);
+    t.chars(" W");
+    assert!(t.pump_until(UI_WAIT, |a| a.sweep_blocked()));
+    assert!(!t.app().confirming_sweep());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    for path in [&pipe, &peer] {
+        assert_eq!(fs::symlink_metadata(path).unwrap().ino(), ino);
+    }
+}
+
+fn named_pipe_aliases(base: &Path, reader: Reader) {
+    use crate::storage::RootStatus;
+
+    for (stored, alternate) in [("left", "LEFT"), ("caf\u{e9}", "cafe\u{301}")] {
+        let temporary = tempfile::tempdir_in(base).unwrap();
+        let home = temporary.path();
+        let left = home.join(stored);
+        let alias = home.join(alternate);
+        let sibling = home.join("right");
+        fifo(&left);
+        fs::hard_link(&left, &sibling).unwrap();
+
+        if !alias.try_exists().unwrap() {
+            // A case-sensitive APFS volume need not resolve the other case.
+            assert_eq!(alternate, "LEFT");
+            continue;
         }
+
+        // An alternate spelling cannot take the byte-exact shortcut.
+        // Cancel between reads and check that no evidence can escape.
+        use crate::platform::{FsError, Provider, RootEvidence};
+        let checks = std::cell::Cell::new(0);
+        let mut interrupted = RootEvidence::default();
+        Darwin::new(reader)
+            .resolve_root_for_scan(
+                &alias,
+                &|| {
+                    checks.set(checks.get() + 1);
+                    checks.get() >= 2
+                },
+                &mut interrupted,
+            )
+            .unwrap();
+        assert_eq!(checks.get(), 2);
+        assert_eq!(interrupted.pipe, PipeEvidence::Unverified);
+
+        // Change the parent after its first stamp. An inaccessible root
+        // still carries the first FIFO identity back to the coordinator.
+        let changed = std::cell::Cell::new(false);
+        let mut failed = RootEvidence::default();
+        let provider = Darwin::new(reader);
+        let original = provider.lstat(&left).unwrap();
+        let err = provider
+            .resolve_root_for_scan(
+                &left,
+                &|| {
+                    if !changed.replace(true) {
+                        fs::create_dir(home.join("late")).unwrap();
+                    }
+
+                    false
+                },
+                &mut failed,
+            )
+            .unwrap_err();
+        assert_eq!(err, FsError::identity_changed());
+        assert_eq!(failed.pipe, PipeEvidence::Unverified);
+        assert_eq!(failed.displaced, [(original.id(), original.btime)]);
+
+        let both = scan(&[&left, &alias, &sibling], reader, 2);
+        let roots = both.roots();
+        assert_eq!(roots[1].status, RootStatus::Duplicate, "{alternate}");
+        assert_eq!(roots[0].node, roots[1].node);
+        assert_ne!(roots[0].node, roots[2].node);
+
+        let mut t = explorer_roots(vec![home.to_owned(), alias], home, reader);
+        let covered = t.app().result().unwrap().clone();
+        let root = &covered.roots()[1];
+        assert_eq!(root.status, RootStatus::Covered);
+        let n = covered.node(root.node.unwrap());
+        assert_eq!(n.path(), left);
+        assert_eq!(n.pipe(), PipeEvidence::Fifo);
+        assert_eq!(n.link_group().unwrap().paths, 2);
+        assert_eq!(covered.totals().others, 2);
+
+        let ino = fs::symlink_metadata(&sibling).unwrap().ino();
+        mark(&mut t, &left);
+        t.chars("W");
+        assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
+        let frame = t.render();
+        assert!(frame.contains("1 entry · 1 root · 1 named pipe"), "{frame}");
+        assert_eq!(
+            frame
+                .matches("Removing pipe names can disrupt jobs.")
+                .count(),
+            1
+        );
+
+        confirm(&mut t);
+        assert!(t.pump_until(UI_WAIT, |a| a.sweep_refreshed()));
+        let receipt = t.app().sweep_receipt();
+        assert_eq!(receipt.request.order(), [n.id()]);
+        assert_eq!(receipt.attempts().len(), 1);
+        assert_eq!(receipt.counts().removed, 1);
+        assert!(!left.try_exists().unwrap());
+        assert_eq!(fs::symlink_metadata(&sibling).unwrap().ino(), ino);
+    }
+}
+
+#[test]
+fn named_pipes() {
+    supervise_with("execute::fixtures::named_pipes", sockets, |base| {
+        pipes::bounded(base, |base| {
+            for reader in [Reader::Bulk, Reader::Fstatat] {
+                println!("{reader:?}");
+                named_pipe_without_parent_listing(base, reader);
+                named_pipe_aliases(base, reader);
+                temporary::named_pipe(base, reader);
+                pipes::interactive(base, |home| explorer(home, reader));
+                pipes::bindings(
+                    base,
+                    |paths| scan(paths, reader, 2),
+                    |p| place_socket(reader, p),
+                );
+            }
+        });
     });
 }
 

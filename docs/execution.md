@@ -36,7 +36,9 @@ None of these checks grants permission.
 1. `W` captures the ordinary marked set from the installed result outside
    Review. The worker uses only that snapshot. It checks the marks,
    groups blockers and sums stored logical and per-path allocated bytes
-   for the effective roots. Neither `W` nor `s` creates a native backend
+   for the effective roots. It counts named pipes in the final operation
+   order and warns about disrupting jobs even if classification is
+   unavailable. Neither `W` nor `s` creates a native backend
    or reads the filesystem. A blocked request has no confirmation option.
 2. The confirmation opens on **Cancel**. A deliberate focus change and
    a subsequent Enter on **Delete** are required. The input
@@ -208,6 +210,37 @@ their independent rules, including writer checks. Their handles, reports
 and affirmative evidence can never initiate removal. The executor neither
 enumerates processes nor runs tools.
 
+### Named pipes
+
+A FIFO is eligible as a marked name or as part of a marked folder. It
+may still be in use. Removing its name can disrupt jobs that need to
+connect or reconnect. Sweep never opens an endpoint, reads or writes
+pipe data, waits for a peer or checks whether a pipe is idle.
+
+The [scan](architecture.md#storage-model) must positively identify a
+FIFO from returned no-follow metadata. Darwin uses `VFIFO` in a bulk
+record or `S_IFIFO` from stat. Linux requires `STATX_TYPE` and `S_IFIFO`.
+The name, listing hint, permission bits, length and public `other` kind
+cannot establish this. Require a nonzero device, inode, birth time and
+link count, plus permission, length, modification and change fields.
+No [epoch exception](#epoch-creation-times) applies to a FIFO.
+Conflicting observations of a name or its hard links block review,
+including conflicts with skipped rows and repeated Darwin lookups.
+If a complete listing omits a previously resolved pipe, review blocks it.
+When a nested root has been replaced or a lookup fails after returning
+a FIFO identity, the earlier observation can still block surviving links.
+It adds no paths or bytes. These checks use the snapshot alone.
+[Alias resolution](accounting.md#hard-links-and-file-identity) groups
+roots. It never permits deletion through an alternate spelling.
+
+At binding and the final name check, both adapters compare the live FIFO
+type as well as identity and ordinary leaf metadata. They check the type
+again if a name remains after the call, including when verifying a denial.
+A consumed step can unlink just that raw name in the verified parent,
+without `REMOVEDIR`. See [Darwin unlinkat](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/unlink.2#L50-L91)
+and [Linux unlinkat](https://man7.org/linux/man-pages/man2/unlink.2.html).
+Other names of that pipe survive unless included in the review.
+
 ## Epoch creation times
 
 A zero in `st_birthtime` cannot distinguish a missing field from an
@@ -315,7 +348,7 @@ protected `/private/etc`. Applied on Linux, that table would allow
 | Core system trees | Reject `/System`, `/bin`, `/sbin`, `/dev`, `/private/etc`, `/private/var` and their descendants, with the single exception below. Reject `/usr` and descendants except the `/usr/local` branch. |
 | Temporary directory | Only strict descendants of [this account’s verified temporary directory](#verified-macos-temporary-directory) can qualify under `/private/var`. Protect the directory itself, its ancestors, other accounts, sibling `C` and `0` trees, lookalikes and `/private/var/tmp`. |
 | Containers and system aliases | Reject `/`, `/Users`, `/Volumes`, `/Library`, `/Applications`, `/opt`, `/private`, `/private/tmp`, `/usr/local`, `/etc`, `/var` and `/tmp` themselves. Resolve scanned parents only by their verified spelling. |
-| Objects | Only regular files, symbolic links themselves and directories are supported. A FIFO, socket, device or unknown entry stops the whole request. |
+| Objects | Regular files, directories, symbolic links themselves and [verified named pipes](#named-pipes) are supported. Sockets, devices, whiteouts and unknown objects block the affected group. |
 
 **Linux**
 
@@ -451,8 +484,12 @@ The live driver consumes this order once.
    On subsequent bindings, repeat the live checks for every epoch ancestor
    even when the immediate parent has a cached stamp. Under the temporary
    directory, repeat strong ancestry and mount checks as well.
-   Require the stored spelling via no-follow attributes. Record parent
-   stamps only after verification, including for a standalone first file.
+   Require the stored spelling via no-follow attributes. For a FIFO
+   scanned with multiple links, the named lookup can report a sibling's
+   name on APFS. In that case check the exact name bytes and inode in
+   the held parent's directory entries before the no-follow stat. Stop
+   on a missing match, read error or cancellation. Record parent stamps
+   only after verification, including for a standalone first file.
 3. Before changing a selected directory's contents, open it relative to
    the verified parent without following links. Compare the descriptor,
    timestamps, mode, volume and mount status. Enumerate its immediate raw
@@ -477,10 +514,11 @@ The live driver consumes this order once.
 
 The worklist, stamps, link tracking and report are bounded by reviewed
 entries. Membership uses binary search in the sorted arena and a temporary
-set for one directory. No per-file sibling listing is needed. At most
-three directory descriptors are held at once. The fixed-depth temporary
-directory check uses at most two beside a held parent, after any child
-and listing have closed. Reopening a path costs work
+set for one directory. Only a multiply linked FIFO on APFS needs a
+per-name search of the parent. It streams entries up to the exact match.
+At most three directory descriptors are held at once. The fixed-depth
+temporary directory check uses at most two beside a held parent, after
+any child and listing have closed. Reopening a path costs work
 proportional to its depth and retains the scanner's path length limit.
 
 ### Linux operation
@@ -813,9 +851,32 @@ this same isolation. It verifies a default cancellation, a change after
 preview, overlapping marks, an ordinary file, hidden content, a symlink,
 a hard link and refresh. It checks the remaining names, identities,
 contents and link count on disk independently of scanner output.
+`execute::fixtures::named_pipes` runs the [shared no-peer cases](../tests/support/pipes.rs)
+under a timeout with both readers. The explorer reviews seven names
+under `out`, just `channel`, or the folder and its overlapping mark.
+Check Cancel, exact call order, surviving names, one refresh and `V`.
+For a pipe inside the synthetic macOS temporary directory, require both
+the directory evidence and the exact name. Check both warnings, cancellation
+and the surviving link outside the selected tree.
+Case and Unicode aliases of hard-linked pipes must bind to the right name,
+produce one warning and leave the other link intact. Interrupt the name
+search between directory reads and change the parent during a separate
+lookup. The failed root must retain its original identity as evidence
+against a surviving link. In a searchable but non-listable `0311`
+parent, public lookup and the scan must retain a known pipe's metadata.
+Overview must block removal even if the parent becomes readable after
+the scan. Direct roots, hard links, verified denial, case changes and a synchronous
+gate before the second step exercise revalidation and cancellation.
+The gate substitutes a FIFO, file, symlink, socket or ancestor. Only the
+first operation has run when verification stops.
+
 `execute::fixtures::interactive_review_remaining` uses both readers in the
-same sandbox. A nested FIFO blocks one group in the snapshot. The test
-checks the removed sibling, skipped entries, sentinel, replay and refresh.
+same sandbox. A nested socket blocks one group, including its FIFO.
+After `s` the test checks that only the independent folder, its pipe
+and its regular file are removed. It checks all skipped entries, the
+sentinel, replay and refresh. The supervisor leaves closed Unix socket
+names in the disposable writable area before starting the sandbox.
+The child needs no socket creation permission.
 `permission_and_unsupported_object` also uses both readers to keep a nested
 `0555` folder, remove its sibling and refuse a split account home twice, before
 and after the refresh.
@@ -963,14 +1024,15 @@ cases use a synthetic account home with the real account checks.
 | `changes_protection_and_interruption` | A replaced or substituted entry, a moved directory, a symlink inserted or an ancestor swapped above the parent, a missing entry, edited contents, mode and time drift, a late child, a case-variant name, cancellation before and during the operation, and a new child or a concurrent edit after the first removal (a partial result). The home and a directory enclosing it are refused before the first effect. |
 | `symlinked_home_protects_every_spelling` | The configured home has a symlinked parent and a final symlink. Marking either link, the destination or an enclosing folder stops the whole request. An ordinary file inside the home and an unrelated link remain eligible. |
 | `mount_lab_preserves_collisions` | A pre-existing grant directory or sentinel survives partial setup. The supervisor cleans up only the entries it created. |
-| `permission_and_unsupported_object` | A FIFO or socket blocks preparation. A `0555` parent blocks a direct mark. The explorer keeps a nested `0555` folder and removes a sibling after reduced review. A `0575` parent still denies its owner with `EACCES` and the name remains without a retry. Splitting the account home is refused before the first effect, and so is a second review of the marks that survive the refresh. |
+| `named_pipes` | The same bounded no-peer, explorer, hard-link, replacement, cancellation and denial checks as on APFS, with Landlock confinement. |
+| `permission_and_unsupported_object` | Both listening and closed Unix sockets block preparation. A `0555` parent blocks a direct mark. The explorer keeps a nested `0555` folder and removes a sibling after reduced review. A `0575` parent still denies its owner with `EACCES` and the name remains without a retry. Splitting the account home is refused before the first effect, and so is a second review of the marks that survive the refresh. |
 | `changed_folders_preserve_unrelated_work` | The same changed-folder and hard-stop cases as on macOS, under Landlock. |
 | `interactive_permission_denial` | The ten reviewed entries, six calls, five confirmed removals, surviving identities and contents, one refreshed mark and an identical receipt on replay. |
 | `permission_denial_boundaries` | Entry, parent stamp and home changes during postchecks. A refused folder with a late child counts as failed, a replaced one as uncertain. Cancellation, a new child, an edit or replacement after denial. Cross-branch hard links, multiple denied branches, a denied directory removal and independently denied roots sharing a parent. |
 | `direct_roots_verify_parent_before_first_effect` | A direct root's parent is verified before any effect. |
 | `wide_tree_and_deterministic_order` | 1,032 operations across 1,024 leaves in deterministic order. |
 | `later_replacement_keeps_confirmed_prefix_and_unattempted_suffix` | A later replacement stops the explorer's operation with the exact confirmed prefix. |
-| `interactive_changed_ancestor`, `interactive_review_remaining` | The real explorer with the Linux provider: an ancestor change after preview, and a FIFO-blocked group with **Review remaining**, skipped rows and `V` replay. |
+| `interactive_changed_ancestor`, `interactive_review_remaining` | The real explorer with the Linux provider: an ancestor change after preview, and a socket-blocked group with **Review remaining**. Only the independent folder and its contents, including a FIFO, are removed. Check skipped rows and `V` replay. |
 | `interactive_native_sweep` | Overlapping marks (folder, hidden child, file, symlink, hard link), a default Cancel and a change after preview rejected before mutation. All five marks survive refresh. A new confirmation removes the entries. Names, inodes, link counts and contents are checked on disk. |
 
 ### Linux mount fixtures
@@ -1013,7 +1075,7 @@ reverse creation order.
 | An item inside the separate loop ext4 | Removed |
 | Writable bind of a synthetic protected subtree | Zero attempts. The original and outside sentinels survive. A protected alias vetoes an eligible sibling even after a reduced review keeps the protected branch. The sibling alone succeeds through the same bind. |
 | Confined target with the whole-volume view withheld from the table | Unverifiable mapping, zero attempts |
-| Two binds of one directory, same device, inode, birth time and parent stamp across the switch | Both layers independently allow removal. A stale listed entry, direct file and direct tree each stop before the first attempt. After one removal and one denial, the switch stops both later siblings before dispatch. A removal that completes during the switch counts as removed. The same adapter then stops on the event before its next step, even for an unchanged path. |
+| Two binds of one directory, same device, inode, birth time and parent stamp across the switch | Both layers independently allow removal. A stale listed entry, direct file, direct tree and both listed and direct FIFO marks each stop before the first attempt. After one removal and one denial, the switch stops both later siblings before dispatch. A removal that completes during the switch counts as removed. The same adapter then stops on the event before its next step, even for an unchanged path. |
 | Bind, file bind and tmpfs roots inside a scan; the read-only bind, small-inode and casefold roots inside a scan of `DIR` | Blocked in preparation (boundary) |
 | A bind or file bind root that is itself a scan root | Refused live (boundary), nothing attempted |
 | An item on the tmpfs or the read-only bind mount | Refused live (boundary), nothing attempted |
@@ -1085,6 +1147,7 @@ tests above have run on these hosts:
 | x86_64 virtual machine, Linux 6.18, ext4 root, Landlock ABI 7, a disposable unprivileged account | Original confined fixtures, mount boundaries, provider suite and release smoke | New alias and transition cases, case folding (unsupported kernel) and automount (no systemd) |
 | x86_64 virtual machine, Linux 6.18.44, ext4 root on which `/` and `/home` report an epoch creation time, Landlock ABI 7, a disposable unprivileged account | Confined fixtures, where every removal passes two epoch ancestors, plus mount boundaries, writable aliases and the epoch image case | Serial mount transition, case folding (unsupported kernel), automount (no systemd) and release smoke |
 | aarch64 virtual machine, Linux 7.0.0-44-generic, ext4 root, Landlock ABI 8 | Confined fixtures, release smoke, provider including automount and case folding, writable aliases and the serial mount transition | Other kernels and storage configurations |
+| aarch64 virtual machine, Linux 7.0.0-48-generic, ext4 root, Landlock ABI 8 | Confined FIFO and socket cases, release smoke, provider including automount and case folding, writable aliases and serial mount changes with listed and direct pipes | Other kernels and storage configurations |
 
 CI runs these steps on its x86-64 and arm64 Ubuntu runners as the
 runner's ordinary account. Any skip fails the job. The

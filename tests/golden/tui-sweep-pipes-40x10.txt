@@ -1,0 +1,10 @@
+ PERMANENT DELETION · NO UNDO
+ 7 entries · 1 root · 2 named pipes
+ Pause builds and file syncing first.
+ A stop won't undo earlier deletions.
+ Sweep may skip changed folders or
+ denied items and delete other entries.
+ Removing pipe names can disrupt jobs.
+ Snapshot · 17 B logical · 1.0 KB
+ [ Cancel ]    Delete             1 / 13
+ ↑↓ scroll  ←→ choose  Enter  Esc cancel

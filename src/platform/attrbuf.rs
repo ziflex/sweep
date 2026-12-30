@@ -13,7 +13,7 @@
 //! relative to the reference itself. Fields are 4-byte aligned, so 8-byte
 //! values are read with `from_ne_bytes`, never through typed pointers.
 
-use super::{Kind, Meta};
+use super::{Kind, Meta, PipeEvidence};
 
 // Values from <sys/attr.h> (macOS SDK). Duplicated here so the parser builds
 // on every platform; `darwin::bulk` asserts they match `libc`.
@@ -43,6 +43,7 @@ pub const DIR_MNTSTATUS_MNTPOINT: u32 = 0x1;
 const VREG: u32 = 1;
 const VDIR: u32 = 2;
 const VLNK: u32 = 5;
+pub(crate) const VFIFO: u32 = 7;
 
 /// Attributes requested by sweep, per group.
 pub const REQ_COMMON: u32 = ATTR_CMN_RETURNED_ATTRS
@@ -61,7 +62,9 @@ pub const REQ_DIR: u32 =
 pub const REQ_FILE: u32 =
     ATTR_FILE_LINKCOUNT | ATTR_FILE_TOTALSIZE | ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH;
 
-pub(crate) const EPOCH_COMMON: u32 = ATTR_CMN_RETURNED_ATTRS
+// The same comparison fields establish a complete FIFO observation
+// and corroborate an explicitly reported Unix epoch.
+pub(crate) const COMPARISON_COMMON: u32 = ATTR_CMN_RETURNED_ATTRS
     | ATTR_CMN_NAME
     | ATTR_CMN_DEVID
     | ATTR_CMN_FILEID
@@ -70,7 +73,7 @@ pub(crate) const EPOCH_COMMON: u32 = ATTR_CMN_RETURNED_ATTRS
     | ATTR_CMN_CRTIME
     | ATTR_CMN_MODTIME
     | ATTR_CMN_CHGTIME;
-pub(crate) const EPOCH_FILE: u32 = ATTR_FILE_DATALENGTH | ATTR_FILE_LINKCOUNT;
+pub(crate) const COMPARISON_FILE: u32 = ATTR_FILE_DATALENGTH | ATTR_FILE_LINKCOUNT;
 
 /// What the scanner may do with one parsed entry (the attribute contract,
 /// docs/architecture.md *Bulk attributes*).
@@ -191,10 +194,21 @@ pub fn parse<'a>(
     count: usize,
     out: &mut Vec<BulkEntry<'a>>,
 ) -> Result<(), Malformed> {
+    parse_observed(buf, count, |row, _| out.push(row))
+}
+
+/// Keep the returned vnode type private to the scanner. Public bulk rows
+/// retain their original shape and report all special entries as Other.
+pub(crate) fn parse_observed<'a>(
+    buf: &'a [u8],
+    count: usize,
+    mut accept: impl FnMut(BulkEntry<'a>, PipeEvidence),
+) -> Result<(), Malformed> {
     let mut remaining = buf;
+
     for _ in 0..count {
-        let (row, tail) = parse_first(remaining)?;
-        out.push(row);
+        let (row, tail, pipe) = parse_first(remaining)?;
+        accept(row, pipe);
         remaining = tail;
     }
     Ok(())
@@ -202,7 +216,7 @@ pub fn parse<'a>(
 
 /// The single-name lookup also consumes this format. It needs no heap buffer
 /// for a list of one entry at each step.
-pub(crate) fn parse_first(buf: &[u8]) -> Result<(BulkEntry<'_>, &[u8]), Malformed> {
+pub(crate) fn parse_first(buf: &[u8]) -> Result<(BulkEntry<'_>, &[u8], PipeEvidence), Malformed> {
     let len_bytes = buf
         .first_chunk::<4>()
         .ok_or(Malformed("entry header past end"))?;
@@ -213,10 +227,12 @@ pub(crate) fn parse_first(buf: &[u8]) -> Result<(BulkEntry<'_>, &[u8]), Malforme
     let (entry, tail) = buf
         .split_at_checked(len)
         .ok_or(Malformed("entry past end of buffer"))?;
-    Ok((parse_entry(entry)?, tail))
+    let (row, pipe) = parse_entry(entry)?;
+
+    Ok((row, tail, pipe))
 }
 
-fn parse_entry(entry: &[u8]) -> Result<BulkEntry<'_>, Malformed> {
+fn parse_entry(entry: &[u8]) -> Result<(BulkEntry<'_>, PipeEvidence), Malformed> {
     let mut c = Cursor { buf: entry, pos: 4 };
     let returned = [c.u32()?, c.u32()?, c.u32()?, c.u32()?, c.u32()?];
     let cmn = returned[0];
@@ -331,11 +347,13 @@ fn parse_entry(entry: &[u8]) -> Result<BulkEntry<'_>, Malformed> {
     // Directory link counts and lengths do not have file semantics.
     m.epoch_birth = m.btime == 0
         && errno == 0
-        && cmn & EPOCH_COMMON == EPOCH_COMMON
+        && cmn & COMPARISON_COMMON == COMPARISON_COMMON
         && m.dev != 0
         && m.ino != 0
         && match m.kind {
-            Kind::File => file & EPOCH_FILE == EPOCH_FILE && data_length.is_some() && m.nlink != 0,
+            Kind::File => {
+                file & COMPARISON_FILE == COMPARISON_FILE && data_length.is_some() && m.nlink != 0
+            }
             Kind::Dir => {
                 dir & ATTR_DIR_MOUNTSTATUS != 0
                     && !m.mount_point
@@ -344,12 +362,30 @@ fn parse_entry(entry: &[u8]) -> Result<BulkEntry<'_>, Malformed> {
             }
             _ => false,
         };
-    Ok(BulkEntry {
+
+    let row = BulkEntry {
         name,
         meta: m,
         errno,
         returned,
-    })
+    };
+
+    // A partial record going to stat need only identify a pipe without
+    // contradictions. A record used directly needs every comparison field.
+    let pipe = if objtype != VFIFO || errno != 0 {
+        PipeEvidence::None
+    } else if dir == 0
+        && (file & ATTR_FILE_DATALENGTH == 0 || data_length.is_some())
+        && (check(&row) == Verdict::NeedStat
+            || (cmn & COMPARISON_COMMON == COMPARISON_COMMON
+                && file & COMPARISON_FILE == COMPARISON_FILE))
+    {
+        PipeEvidence::Fifo
+    } else {
+        PipeEvidence::Unverified
+    };
+
+    Ok((row, pipe))
 }
 
 /// Synthetic `getattrlistbulk` buffers laid out the way the kernel does,
@@ -629,6 +665,68 @@ mod tests {
     }
 
     #[test]
+    fn only_returned_vfifo_identifies_a_named_pipe() {
+        let mut spec = Spec::file(b"file.c", 7, 0, 0);
+        spec.objtype = VFIFO;
+        spec.mode = 0;
+
+        let observe = |s: &Spec| {
+            let buf = encode(s);
+            let (row, _, pipe) = parse_first(&buf).unwrap();
+            (row.meta, pipe)
+        };
+
+        let (m, pipe) = observe(&spec);
+        assert_eq!((m.kind, m.mode, m.mode_missing), (Kind::Other, 0, false));
+        assert_eq!(pipe, PipeEvidence::Fifo);
+
+        // Block and character devices, sockets, whiteouts and unknown
+        // vnode types all share the same public reporting category.
+        for objtype in [3, 4, 6, 8, 99] {
+            let other = Spec {
+                objtype,
+                ..spec.clone()
+            };
+            assert_eq!(observe(&other), (m, PipeEvidence::None));
+        }
+
+        for bit in [
+            ATTR_CMN_CRTIME,
+            ATTR_CMN_MODTIME,
+            ATTR_CMN_CHGTIME,
+            ATTR_CMN_ACCESSMASK,
+        ] {
+            let mut missing = spec.clone();
+            missing.cmn &= !bit;
+            assert!(matches!(verdict(&missing), Verdict::Complete(_)));
+            assert_eq!(observe(&missing).1, PipeEvidence::Unverified);
+        }
+
+        for bit in [ATTR_FILE_LINKCOUNT, ATTR_FILE_DATALENGTH] {
+            let mut missing = spec.clone();
+            missing.file &= !bit;
+            assert_eq!(observe(&missing).1, PipeEvidence::Unverified);
+        }
+
+        assert_eq!(
+            observe(&Spec {
+                datalen: -1,
+                ..spec.clone()
+            })
+            .1,
+            PipeEvidence::Unverified
+        );
+        spec.times[0] = (0, 0);
+        assert!(!observe(&spec).0.epoch_birth);
+        spec.errno = 5;
+        assert_eq!(observe(&spec).1, PipeEvidence::None);
+        spec.errno = 0;
+        spec.cmn &= !ATTR_CMN_OBJTYPE;
+        assert_eq!(verdict(&spec), Verdict::NeedStat);
+        assert_eq!(observe(&spec).1, PipeEvidence::None);
+    }
+
+    #[test]
     fn epoch_proof_needs_a_complete_regular_file_record() {
         let mut file = Spec::file(b"normalized", 19, 0, 0);
         file.times[0] = (0, 0);
@@ -703,7 +801,7 @@ mod tests {
             |s| s.dev = 0,
             |s| s.mount = DIR_MNTSTATUS_MNTPOINT,
             |s| s.dir = 0,
-            |s| s.file = EPOCH_FILE,
+            |s| s.file = COMPARISON_FILE,
         ];
         for edit in edits {
             let mut bad = dir.clone();
