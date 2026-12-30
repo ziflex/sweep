@@ -135,6 +135,9 @@ Findings:
 
 ## Memory per entry
 
+For peak RSS, retained heap and repeated interactive rescans, see the
+[PERF.8 memory study](research/perf8/README.md).
+
 `--timings` (hidden flag) reports the result's heap use. Tree fixture: **106
 B/entry** in total — node records 88 B (19.8 MB), names 2 B (0.45 MB,
 names are short here), directory statistics 16 B averaged over all entries
