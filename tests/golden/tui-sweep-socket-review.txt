@@ -5,8 +5,7 @@
  Skipped groups · 1
  Kept parent · /r/Toolbox
    Kept parent · /r/Toolbox/run
-   Kept · /r/Toolbox/run/s-1234abcd · Unix socket · Local programs may use this path to
- communicate. Sweep keeps the socket and its parent folders.
+   Kept · /r/Toolbox/run/s-1234abcd · Unix socket
  Snapshot · 18 B logical · 1.5 KB allocated per path
  Space released is unknown.
  Selected roots · includes hidden items
@@ -16,6 +15,7 @@
  /r/Toolbox/downloads/archive
  /r/Toolbox/downloads
  /r/Toolbox/run/trace.log
+
 
 
 

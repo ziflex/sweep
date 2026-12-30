@@ -165,7 +165,7 @@ const NOTES: &[&str] = &[
     "Partial (≥) means unseen entries may be newer. A recent observation can prove a newer-only match. Older and bounded ranges need complete evidence. Unknown means no usable time.",
     "Future times pass newer-only filters. Modification times cannot establish last access, use or whether to delete.",
     "Only an explicitly confirmed manual Sweep permanently deletes entries.",
-    "Local programs may use Unix sockets to communicate. Sweep keeps sockets and their parent folders.",
+    crate::tui::sweep::SOCKET_NOTICE,
     "When offered, s reviews all eligible siblings, including hidden items. Check the deletion order. Cancel restores your marks.",
     "Pause builds and file syncing before deleting. Changes can make Sweep delete a different file.",
     "If a denied entry is verified to remain, Sweep keeps its branch and can still delete other confirmed entries.",

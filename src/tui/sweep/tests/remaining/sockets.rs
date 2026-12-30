@@ -50,8 +50,19 @@ fn fresh_confirmation_removes_only_the_displayed_siblings() {
             let blocked = prepare(&mut t, "W", Page::Blocked);
             assert!(blocked.contains("1 selected · 2 to review"), "{blocked}");
             assert!(blocked.contains("s Review remaining") && !blocked.contains("Delete"));
-            assert!(blocked.contains("Local programs may use this path"));
+            assert!(blocked.contains(SOCKET_NOTICE));
             assert_eq!(t.app().selection.set, [root].into());
+
+            if cancel {
+                capture("socket-blocked", &blocked);
+                t.resize(40, 10);
+                let narrow = t.render();
+                assert!(narrow.contains("Unix sockets") && narrow.contains("communicate"));
+                capture("socket-blocked-40x10", &narrow);
+                t.resize(100, 24);
+                t.render();
+            }
+
             let review = prepare(&mut t, "s", Page::Confirm);
 
             for name in &KEPT[..3] {
@@ -70,7 +81,6 @@ fn fresh_confirmation_removes_only_the_displayed_siblings() {
             assert!(log.attempts.lock().unwrap().is_empty());
 
             if cancel {
-                capture("socket-blocked", &blocked);
                 capture("socket-review", &review);
                 t.resize(40, 10);
                 capture("socket-40x10", &t.render());

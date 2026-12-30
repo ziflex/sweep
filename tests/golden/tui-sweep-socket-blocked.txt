@@ -1,10 +1,10 @@
  Nothing deleted · Sweep blocked
  1 selected · 2 to review
+ Local programs may use Unix sockets to communicate. Sweep keeps sockets and their parent folders.
  Review includes siblings, even hidden items. Check all proposed removals.
  Kept parent · /r/Toolbox
    Kept parent · /r/Toolbox/run
-   Kept · /r/Toolbox/run/s-1234abcd · Unix socket · Local programs may use this path to
- communicate. Sweep keeps the socket and its parent folders.
+   Kept · /r/Toolbox/run/s-1234abcd · Unix socket
 
 
 
@@ -20,5 +20,5 @@
 
 
 
- Marks retained                                                                                1 / 4
+ Marks retained                                                                                1 / 5
  ↑↓ scroll · s Review remaining · 4 Selection · r rescan · Enter/Esc return

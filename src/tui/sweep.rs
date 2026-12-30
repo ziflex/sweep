@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 /// The request no longer matches the installed scan or selection.
 const STALE: &str = "The scan or selection changed. Review again";
+pub(super) const SOCKET_NOTICE: &str = "Local programs may use Unix sockets to communicate. Sweep keeps sockets and their parent folders.";
 
 mod projection;
 pub use projection::Projection;
@@ -271,7 +272,7 @@ fn reason(err: engine::Error, protection: engine::Protection) -> String {
             }
         },
         ReadOnlyDirectory => "Read-only folder · no write bits at scan time",
-        Socket => "Unix socket · Local programs may use this path to communicate. Sweep keeps the socket and its parent folders.",
+        Socket => "Unix socket",
         Unsupported => "Only files, folders, symbolic links and named pipes are supported",
         Cancelled => "Cancellation requested",
         Io(libc::EACCES) => "Permission denied (EACCES)",
@@ -340,6 +341,7 @@ pub(super) struct Diagnostics {
     protection: engine::Protection,
     summaries: Vec<SummaryRow>,
     details: Vec<(usize, usize)>,
+    has_sockets: bool,
     skipped: bool,
 }
 
@@ -351,6 +353,8 @@ impl Diagnostics {
     ) -> Self {
         let mut summaries = Vec::new();
         let mut details = Vec::new();
+        let mut has_sockets = false;
+
         for (i, g) in groups.iter().enumerate() {
             summaries.push(SummaryRow {
                 group: i,
@@ -367,6 +371,7 @@ impl Diagnostics {
             let mut by_reason = std::collections::HashMap::new();
             let mut rows = Vec::with_capacity(g.findings.len());
             for (j, f) in g.findings.iter().enumerate() {
+                has_sockets |= f.error == engine::Error::Socket;
                 let key = (Self::explanation(&scan, f, protection), f.source);
                 let row = *by_reason.entry(key).or_insert_with(|| {
                     summaries.push(SummaryRow {
@@ -391,6 +396,7 @@ impl Diagnostics {
             protection,
             summaries,
             details,
+            has_sockets,
             skipped: false,
         }
     }
@@ -1132,6 +1138,11 @@ impl App {
             let counts = format!("{count} blocked · {left} remaining");
             let summary = format!("{marks} selected · {counts}");
             let split = details.groups.iter().any(|g| g.split);
+
+            // Long parent paths can fill the first page on a narrow screen.
+            if details.has_sockets {
+                s.blocked.push(SOCKET_NOTICE.into());
+            }
 
             if split {
                 s.blocked_counts = format!("{marks} selected · {left} to review");

@@ -131,6 +131,8 @@ fn nested(
         }
         Case::NewChild => {
             fs::write(&new, b"new").unwrap();
+            // Make the folder change observable even within one clock tick.
+            continuation::touch_folder(&downloads);
             Some(identity(&new))
         }
     };
