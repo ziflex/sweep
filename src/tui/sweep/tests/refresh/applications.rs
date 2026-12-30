@@ -120,8 +120,8 @@ fn refresh_last_location(redirect: bool) {
     let opened = fs.opened();
 
     if redirect {
-        fs.rename("/selected", "/original");
-        fs.mkdir_all("/other/apps").symlink("/selected", "/other");
+        fs.mkdir_all("/other/apps");
+        fs.replace_with_symlink("/selected", "/other");
     }
 
     gate.release();
@@ -135,8 +135,7 @@ fn refresh_last_location(redirect: bool) {
         );
         assert!(t.app().provisional());
         assert_eq!(fs.opened(), opened);
-        fs.remove("/selected");
-        fs.rename("/original", "/selected");
+        fs.replace_dir("/selected");
         t.chars("r");
     }
 
