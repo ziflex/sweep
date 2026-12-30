@@ -7,6 +7,7 @@ import io
 import os
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -48,27 +49,17 @@ class Gate(unittest.TestCase):
 
     def ran(self, revision, **changes):
         """Record a CI run of `revision` as GitHub reports a successful push to main."""
-        number = len(self.runs) + 1
+        number = changes.get("id", len(self.runs) + 1)
         self.runs[number] = dict(
-            id=number, run_attempt=2, run_started_at="2026-01-02T02:00:00Z",
+            id=number, run_attempt=1,
             head_sha=revision, head_branch="main", event="push",
             path=".github/workflows/ci.yml", repository=dict(full_name=REPO),
             head_repository=dict(full_name=REPO),
             status="completed", conclusion="success") | changes
         run = self.runs[number]
-        manual = run["event"] == "workflow_dispatch"
-        names = gate.ORDINARY | gate.REHEARSAL if manual else gate.ORDINARY
-        skipped = [gate.FORMULA] if manual else [gate.FORMULA, "Qualification"]
         self.jobs[number] = [
-            dict(name=name, run_id=number, run_attempt=run["run_attempt"], head_sha=revision,
-                 started_at=None if name in skipped else "2026-01-02T02:00:01Z",
-                 status="completed", conclusion="skipped" if name in skipped else "success")
-            for name in skipped + sorted(names)]
-        for job in self.jobs[number]:
-            if job["name"] in gate.PACKAGES:
-                target = gate.PACKAGES[job["name"]]
-                job["steps"] = [dict(name=f"Test Homebrew {target} {'a' * 64} {'b' * 64}",
-                                     status="completed", conclusion="success")]
+            dict(name="CI passed", run_id=number, run_attempt=run["run_attempt"], head_sha=revision,
+                 status="completed", conclusion="success")]
         return number
 
     def api(self, path):
@@ -98,7 +89,7 @@ class Gate(unittest.TestCase):
 
     def test_a_tested_commit_of_main_passes(self):
         self.assertIn(f"{self.tagged} is on main and passed CI", self.check())
-        self.assertIn("/actions/runs/1\n", self.out.getvalue())
+        self.assertIn(f"https://github.com/{REPO}/actions/runs/1/attempts/1\n", self.out.getvalue())
         # Main moving on does not withdraw an earlier commit's result.
         later = self.commit("three")
         self.assertIn("passed CI", self.check())
@@ -115,94 +106,109 @@ class Gate(unittest.TestCase):
         git(self.owner, "push", "-q", "origin", "HEAD:refs/heads/main")
         self.assertIn("passed CI", self.check(side))
 
-    def test_only_a_completed_success_of_this_workflow_on_main_counts(self):
-        for changes in (dict(conclusion="failure"), dict(conclusion="cancelled"),
-                        dict(status="in_progress", conclusion=None),
-                        dict(head_sha=self.first), dict(head_branch="topic"),
-                        dict(event="pull_request"), dict(event="schedule"),
-                        dict(path=".github/workflows/other.yml"),
-                        dict(path=gate.CI + "@refs/heads/topic"),
-                        dict(repository=dict(full_name="fork/sweep")),
-                        dict(head_repository=dict(full_name="fork/sweep"))):
-            with self.subTest(changes=changes):
-                self.runs.clear()
-                self.ran(self.tagged, **changes)
-                self.refuse("no successful CI run")
-        # A manual run on main is the same workflow on the same commit.
+    def test_incident_runs_independently_and_together(self):
+        # Model CI passed on the incident SHA. The historical runs lacked
+        # this job. The attempt and carried job start times are from #367.
+        sha = "3f4740abca420f8d84268cccf4087c33c7a10287"
         self.runs.clear()
-        self.ran(self.tagged, event="workflow_dispatch", path=".github/workflows/ci.yml@refs/heads/main")
+        push = self.ran(sha, id=52676343346, conclusion="failure")
+        self.jobs[push][0]["conclusion"] = "failure"
+        self.jobs[push].append(dict(self.jobs[push][0], name="macOS arm64", conclusion="cancelled"))
+        self.jobs[push].append(dict(self.jobs[push][0], name="cargo-deny", conclusion="success"))
+        manual = self.ran(sha, id=52740766199, event="workflow_dispatch",
+                          run_attempt=2, run_started_at="2026-12-30T13:28:43Z")
+        for job, time in (("Linux x86-64", "11:30:14"), ("Linux arm64", "11:37:51"),
+                          ("Linux ASan", "11:30:13"), ("Miri", "11:32:49")):
+            self.jobs[manual].append(dict(self.jobs[manual][0], name=job, started_at=f"2026-12-30T{time}Z"))
+        nightly = self.ran(sha, id=52745305515, event="schedule")
+
+        with patch.dict(self.runs, {push: self.runs[push]}, clear=True):
+            with self.assertRaisesRegex(Failure, "CI ended with failure"):
+                gate.tested(sha)
+        for number in (manual, nightly):
+            with self.subTest(run=number), patch.dict(self.runs, {number: self.runs[number]}, clear=True):
+                self.assertEqual(gate.tested(sha)["id"], number)
+        self.assertEqual(gate.tested(sha)["id"], manual)
+        self.assertIn(f"actions/runs/{manual}/attempts/2/jobs?per_page=100", self.asked)
+        self.assertNotIn(f"actions/runs/{manual}/attempts/1/jobs?per_page=100", self.asked)
+
+    def test_push_needs_no_rehearsal_and_ordinary_job_labels_can_change(self):
+        self.jobs[1].append(dict(self.jobs[1][0], name="Renamed native checks"))
         self.assertIn("passed CI", self.check())
-        # A later success stands beside an earlier failure of the same commit.
-        self.runs.clear()
-        self.ran(self.tagged, conclusion="failure")
-        self.ran(self.tagged)
-        self.assertIn("/actions/runs/2\n", self.check())
-
-    def test_a_successful_run_with_a_missing_suite_does_not_count(self):
-        for conclusion in ("skipped", "cancelled", "failure", None):
-            with self.subTest(conclusion=conclusion):
-                self.jobs[1][2]["conclusion"] = conclusion
-                self.refuse("no successful CI run")
-        self.jobs[1] = self.jobs[1][:1]
-        self.refuse("no successful CI run")
-
-    def test_manual_ci_must_exercise_the_correct_package_path(self):
-        self.runs.clear()
-        run = self.ran(self.tagged, event="workflow_dispatch")
-        for job in self.jobs[run]:
-            if job["name"] not in gate.PACKAGES:
-                continue
-            check, = job["steps"]
-            prerelease = dict(check, name="Verify prerelease " + gate.PACKAGES[job["name"]])
-            for steps in ([], [check, check], [dict(check, conclusion="skipped")], [prerelease],
-                          [dict(check, name=check["name"][:-1])]):
-                with self.subTest(job=job["name"], steps=steps), patch.dict(job, steps=steps):
-                    self.refuse("no successful CI run")
-            job["steps"] = [prerelease]
         with patch.dict(os.environ, GITHUB_REF_NAME="v1.2.3-rc.1"):
             self.assertIn("passed CI", self.check())
 
-    def test_one_missing_leg_duplicate_or_foreign_job_invalidates_the_attempt(self):
-        for event in ("push", "workflow_dispatch"):
-            self.runs.clear()
-            self.ran(self.tagged, event=event)
-            jobs = self.jobs[1]
-            for i, job in enumerate(jobs):
-                if job["conclusion"] == "skipped":
-                    continue
-                for replacement in ([], [job, job], [dict(job, status="in_progress")],
-                                    *([dict(job, conclusion=value)]
-                                      for value in ("failure", "cancelled", "skipped", None)),
-                                    [dict(job, head_sha=self.first)], [dict(job, run_id=42)],
-                                    [dict(job, run_attempt=1)], [dict(job, name="Miri (discovery only)")]):
-                    with self.subTest(event=event, name=job["name"], replacement=replacement):
-                        self.jobs[1] = jobs[:i] + replacement + jobs[i + 1:]
-                        with self.assertRaisesRegex(Failure, "no successful CI run"):
-                            gate.tested(self.tagged)
+    def test_only_this_workflow_and_repository_on_main_count(self):
+        for changes in (dict(conclusion="cancelled"), dict(head_sha=self.first), dict(head_branch="topic"),
+                        dict(event="pull_request"), dict(event="workflow_run"),
+                        dict(path=".github/workflows/other.yml"),
+                        dict(path=gate.CI + "@refs/heads/topic"),
+                        dict(repository=dict(full_name="fork/sweep")),
+                        dict(head_repository=dict(full_name="fork/sweep")),
+                        dict(head_repository=None), dict(run_attempt=0), dict(run_attempt=None)):
+            with self.subTest(changes=changes), patch.dict(self.runs[1], changes):
+                with self.assertRaisesRegex(Failure, "no successful CI run"):
+                    gate.tested(self.tagged)
+        self.assertTrue(all("workflows/ci.yml/runs?" in path for path in self.asked))
+        with patch.dict(self.runs[1], event="workflow_dispatch", path=gate.CI + "@" + gate.MAIN):
+            self.assertIn("passed CI", self.check())
 
-    def test_a_partial_rerun_relabels_old_successes_with_the_new_attempt_number(self):
-        for event in ("push", "workflow_dispatch"):
-            self.runs.clear()
-            self.ran(self.tagged, event=event)
-            leg, = [job for job in self.jobs[1] if job["name"].startswith("Linux arm64")]
-            for start in (None, "invalid", "2026-01-02T01:59:59Z"):
-                with self.subTest(event=event, start=start):
-                    leg["started_at"] = start
-                    with self.assertRaisesRegex(Failure, "no successful CI run"):
-                        gate.tested(self.tagged)
-            leg["started_at"] = self.runs[1]["run_started_at"]
-            self.assertEqual(gate.tested(self.tagged)["id"], 1)
-            del self.runs[1]["run_started_at"]
-            with self.assertRaisesRegex(Failure, "no successful CI run"):
-                gate.tested(self.tagged)
-
-    def test_never_union_partial_runs_but_accept_a_complete_rerun(self):
+    def test_a_failed_rehearsal_does_not_disqualify_an_independent_push(self):
+        self.runs.clear()
+        self.ran(self.tagged, event="schedule", conclusion="failure")
+        self.refuse("CI ended with failure")
         self.ran(self.tagged)
-        self.jobs[1].pop()
-        self.jobs[2].pop(-2)
-        self.refuse("no successful CI run")
+        self.assertIn("/actions/runs/2/attempts/1", self.check())
+
+    def test_a_green_run_requires_one_successful_aggregate_from_this_attempt(self):
+        self.runs.clear()
+        self.ran(self.tagged, run_attempt=2)
+        job, = self.jobs[1]
+        for replacement, reason in (
+                ([], "missing CI passed"),
+                ([dict(job, name="Miri (pure modules)")], "missing CI passed"),
+                ([job, job], "duplicate CI passed"),
+                ([dict(job, status="in_progress")], "pending"),
+                ([dict(job, head_sha=self.first)], "different commit"),
+                ([dict(job, run_id=42)], "different run"),
+                ([dict(job, run_attempt=1)], "wrong CI passed attempt"),
+                ([dict(job, conclusion="skipped")], "CI passed was skipped"),
+                ([dict(job, conclusion="cancelled")], "CI passed ended with cancelled"),
+                ([dict(job, conclusion="failure")], "CI passed ended with failure"),
+                ([dict(job, conclusion=None)], "missing CI passed conclusion")):
+            with self.subTest(jobs=replacement):
+                self.jobs[1] = replacement
+                with self.assertRaisesRegex(Failure, reason):
+                    gate.tested(self.tagged)
+
+    def test_conflicting_attempts_of_one_run_are_ambiguous(self):
+        self.runs[2] = dict(self.runs[1], run_attempt=2, conclusion="failure")
+        self.refuse("ambiguous current attempt")
+        self.assertEqual(len(self.asked), 1)
+
+    def test_never_union_incomplete_runs_and_report_each_decision(self):
+        self.jobs[1].clear()
+        self.ran(self.tagged, event="workflow_dispatch", run_attempt=2, status="in_progress", conclusion=None)
+        self.ran(self.tagged, event="schedule", conclusion="failure")
+        with self.assertRaises(Failure) as refused:
+            self.check()
+        message = str(refused.exception)
+        for detail in (self.tagged, "runs/1/attempts/1", "missing CI passed",
+                       "runs/2/attempts/2", "pending", "wait for CI", "runs/3/attempts/1",
+                       "failure", "re-run failed jobs"):
+            self.assertIn(detail, message)
+        self.assertNotIn("re-run all", message)
         self.ran(self.tagged, run_attempt=3)
-        self.assertIn("/actions/runs/3", self.check())
+        self.assertIn("/actions/runs/4/attempts/3", self.check())
+
+    def test_api_failure_is_distinct_from_no_matching_runs(self):
+        with patch.object(gate, "api", side_effect=subprocess.CalledProcessError(1, "gh")):
+            self.refuse(f"{self.tagged}.*GitHub API error.*retry Release")
+        listing = dict(total_count=1, workflow_runs=[self.runs[1]])
+        with patch.object(gate, "api", side_effect=[listing, ValueError("malformed JSON")]):
+            self.refuse("runs/1/attempts/1.*GitHub API error.*retry Release")
+        self.runs.clear()
+        self.refuse("no runs found")
 
     def test_truncated_lists_stop_the_release(self):
         full = self.api
@@ -244,10 +250,8 @@ class Workflows(unittest.TestCase):
         self.assertIn("qualify:\n    needs: tag\n", self.release)
         self.assertEqual(self.release.count("scripts/release_gate.py"), 1)
 
-    def test_the_skipped_job_is_named_as_in_ci(self):
-        self.assertEqual(self.ci.count(f"    name: {gate.FORMULA}\n"), 1)
-        review = self.ci.split(f"    name: {gate.FORMULA}\n")[1].split("\n    runs-on:")[0]
-        self.assertIn("if: github.event_name == 'pull_request'", review)
+    def test_ci_reports_the_result_the_gate_expects_once(self):
+        self.assertEqual(self.ci.count(f"    name: {gate.PASSED}\n"), 1)
 
     def test_every_commit_of_main_finishes_ci(self):
         header = self.ci.split("\njobs:\n")[0]
