@@ -1,15 +1,17 @@
-//! Candidate collection and joins run in the existing blocking pool.
+//! The driver owns the joins. Only bounded observations go to the pool.
 //! A root's position in the request, never worker order, gives its priority.
 
+mod launchers;
+
+use super::binding::{Access, Request};
 use super::{
-    Catalog, Coverage, Declaration, Gap, Locations, Measurement, Priority, Reader, Reference, Row,
-    desktop, plist,
+    Catalog, Coverage, Declaration, Gap, Locations, Measurement, Observe, Priority, Reference, Row,
+    plist,
 };
-use crate::platform::{FileId, Kind, Platform};
-use crate::storage::{NodeId, ScanResult, State, locate};
+use crate::platform::{Kind, Platform};
+use crate::storage::{NodeId, ScanResult, State};
 use crate::targets::CONFIG_LIMIT;
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::collections::HashSet;
 
 const MAX_ENTRIES: usize = 65_536;
 const MAX_RECORDS: usize = 2048;
@@ -19,13 +21,13 @@ const MAX_COMPONENTS: usize = 262_144;
 pub(crate) fn discover(
     scan: &ScanResult,
     locations: Locations,
-    reader: Option<&Reader>,
+    observe: &mut Observe<'_>,
     stop: &dyn Fn() -> bool,
 ) -> Result<Catalog, Gap> {
     let mut catalog = Catalog {
         scan: scan.identity().clone(),
         coverage: (0..locations.paths.len())
-            .map(|i| coverage(scan, i))
+            .map(|i| coverage(scan, &locations, i))
             .collect(),
         locations,
         rows: Vec::new(),
@@ -34,7 +36,7 @@ pub(crate) fn discover(
     };
     let mut lookup = Lookup {
         scan,
-        reader,
+        observe,
         stop,
         bytes: MAX_BYTES,
         steps: MAX_COMPONENTS,
@@ -43,7 +45,7 @@ pub(crate) fn discover(
 
     if let Err(gap) = match catalog.locations.platform {
         Platform::Darwin => bundles(&mut catalog, &mut lookup, candidates),
-        Platform::Linux => launchers(&mut catalog, &mut lookup, candidates),
+        Platform::Linux => launchers::collect(&mut catalog, &mut lookup, candidates),
     } {
         if gap == Gap::Stopped {
             return Err(gap);
@@ -58,12 +60,16 @@ pub(crate) fn discover(
     Ok(catalog)
 }
 
-fn coverage(scan: &ScanResult, index: usize) -> Coverage {
+fn coverage(scan: &ScanResult, locations: &Locations, index: usize) -> Coverage {
     let root = &scan.roots()[index];
-    let node = root.node.map(|id| scan.node(id));
+    let node = locations
+        .confirmed_node(scan, index)
+        .map(|id| scan.node(id));
     let stats = node.map(|n| n.stats()).unwrap_or_default();
 
-    let issue = if scan.root_conflicts.iter().any(|&(i, _)| i == index) {
+    let issue = if root.node.is_some() && node.is_none() {
+        Some("location changed during traversal")
+    } else if scan.root_conflicts.iter().any(|&(i, _)| i == index) {
         Some("conflicting root observations")
     } else if let Some(issue) = root.issue {
         Some(issue.class().as_str())
@@ -102,24 +108,29 @@ fn candidates(
     let mut uncertain = false;
     let mac = catalog.locations.platform == Platform::Darwin;
 
-    for (root, record) in scan
-        .roots()
-        .iter()
-        .take(catalog.locations.sources)
-        .enumerate()
-    {
+    let sources: Vec<_> = (0..catalog.locations.sources)
+        .map(|root| catalog.locations.confirmed_node(scan, root))
+        .collect();
+    let parents: HashSet<_> = sources.iter().copied().flatten().collect();
+
+    for (root, source) in sources.into_iter().enumerate() {
         let previous_gap = uncertain;
         uncertain |= catalog.coverage[root].issue.is_some();
 
-        let Some(dir) = record.node.filter(|&id| seen.insert(id)) else {
+        let Some(dir) = source.filter(|&id| seen.insert(id)) else {
             continue;
         };
 
         // A second selected directory inside an already measured
         // bundle must not turn its embedded helper into a peer.
         if mac
-            && std::iter::successors(Some(dir), |&n| scan.node(n).parent())
-                .any(|n| scan.node(n).name_bytes().ends_with(b".app"))
+            && std::iter::successors(Some(dir), |&n| scan.node(n).parent()).any(|n| {
+                let node = scan.node(n);
+                node.name_bytes().ends_with(b".app")
+                    && node
+                        .parent()
+                        .is_some_and(|parent| parents.contains(&parent))
+            })
         {
             continue;
         }
@@ -181,15 +192,15 @@ fn candidates(
     Ok(candidates)
 }
 
-struct Lookup<'a> {
+struct Lookup<'a, 'io> {
     scan: &'a ScanResult,
-    reader: Option<&'a Reader>,
+    observe: &'a mut Observe<'io>,
     stop: &'a dyn Fn() -> bool,
     bytes: u64,
     steps: usize,
 }
 
-impl Lookup<'_> {
+impl Lookup<'_, '_> {
     fn check(&self) -> Result<(), Gap> {
         if (self.stop)() {
             Err(Gap::Stopped)
@@ -222,18 +233,14 @@ impl Lookup<'_> {
 
         self.charge(id, 2)?;
         self.bytes = self.bytes.checked_sub(node.logical()).ok_or(Gap::Bytes)?;
-        self.reader
-            .ok_or(Gap::Binding)?
-            .read(self.scan, id, self.stop)
-            .map_err(Gap::from)
+        let request = Request::capture(self.scan, id, Access::ReadRecord)?;
+        (self.observe)(request).map_err(Gap::from)
     }
 
-    fn verify(&mut self, record: NodeId, target: NodeId) -> Result<(), Gap> {
-        let reader = self.reader.ok_or(Gap::Binding)?;
-        self.charge(target, 1)?;
-        reader.verify(self.scan, target, self.stop)?;
-        self.charge(record, 1)?;
-        reader.verify(self.scan, record, self.stop)?;
+    fn verify(&mut self, id: NodeId) -> Result<(), Gap> {
+        self.charge(id, 1)?;
+        let request = Request::capture(self.scan, id, Access::Verify)?;
+        (self.observe)(request)?;
         Ok(())
     }
 }
@@ -247,7 +254,7 @@ fn stopped(gap: Gap) -> Result<Gap, Gap> {
 
 fn bundles(
     catalog: &mut Catalog,
-    lookup: &mut Lookup<'_>,
+    lookup: &mut Lookup<'_, '_>,
     candidates: Vec<Candidate>,
 ) -> Result<(), Gap> {
     for Candidate { id, root, .. } in candidates {
@@ -282,7 +289,8 @@ fn bundles(
             });
 
             if let Some(main) = main {
-                lookup.verify(record, main)?;
+                lookup.verify(main)?;
+                lookup.verify(record)?;
             }
 
             reference.declared = Some(Declaration::Bundle(bundle));
@@ -311,139 +319,4 @@ fn bundles(
     }
 
     Ok(())
-}
-
-fn launchers(
-    catalog: &mut Catalog,
-    lookup: &mut Lookup<'_>,
-    candidates: Vec<Candidate>,
-) -> Result<(), Gap> {
-    let scan = lookup.scan;
-    let records: HashSet<_> = candidates
-        .iter()
-        .map(|c| scan.node(c.id).file_id())
-        .collect();
-    let mut first = HashMap::new();
-    let mut files = HashMap::<NodeId, usize>::new();
-    let points = scan.entry_points();
-
-    for Candidate { root, id, priority } in candidates {
-        lookup.check()?;
-        let node = scan.node(id);
-        let record = launcher(lookup, id, &points, &catalog.locations, &records);
-        let hidden =
-            matches!(record, Err(Gap::Hidden)) || matches!(&record, Ok(Some(r)) if r.entry.hidden);
-        let invalid = record.is_err() && !hidden;
-
-        // Reserve the desktop ID even when the higher file is unusable,
-        // stale, Hidden or not an Application. Never promote a fallback.
-        let priority = match first.get(node.name_bytes()) {
-            Some(&(_, _, true)) => Priority::Uncertain,
-            Some(&(by, masked, _)) => Priority::Shadowed { by, masked },
-            None => {
-                first.insert(node.name_bytes(), (root, hidden, invalid));
-                priority
-            }
-        };
-
-        let (declared, target) = match record {
-            Ok(None) => continue,
-            Ok(Some(r)) => (Some(Declaration::Desktop(r.entry)), r.target),
-            Err(gap) => (None, Err(gap)),
-        };
-
-        let reference = Reference {
-            path: node.path(),
-            root,
-            declared,
-            priority: Some(priority),
-        };
-
-        let (path, measurement, gap) = match target {
-            Ok(target) => {
-                if let Some(&row) = files.get(&target) {
-                    catalog.rows[row].references.push(reference);
-                    continue;
-                }
-
-                files.insert(target, catalog.rows.len());
-                (scan.node(target).path(), Measurement::File(target), None)
-            }
-            Err(gap) => (node.path(), Measurement::Unresolved, Some(stopped(gap)?)),
-        };
-
-        catalog.rows.push(Row {
-            path,
-            measurement,
-            gap,
-            references: vec![reference],
-        });
-    }
-
-    Ok(())
-}
-
-/// A missing or unsupported target leaves a useful declaration. A failed
-/// identity check invalidates the entire association, including its name.
-struct Launcher {
-    entry: desktop::Entry,
-    target: Result<NodeId, Gap>,
-}
-
-fn launcher(
-    lookup: &mut Lookup<'_>,
-    id: NodeId,
-    points: &locate::EntryPoints<'_>,
-    locations: &Locations,
-    records: &HashSet<FileId>,
-) -> Result<Option<Launcher>, Gap> {
-    let text = lookup.read(id)?;
-    let Some(entry) = desktop::parse(&text, lookup.stop)? else {
-        return Ok(None);
-    };
-    let target = entry
-        .path()
-        .and_then(|path| target(lookup.scan, points, locations, Path::new(path), records));
-
-    if let Ok(file) = target {
-        lookup.verify(id, file)?;
-    }
-
-    Ok(Some(Launcher { entry, target }))
-}
-
-fn target(
-    scan: &ScanResult,
-    points: &locate::EntryPoints<'_>,
-    locations: &Locations,
-    path: &Path,
-    records: &HashSet<FileId>,
-) -> Result<NodeId, Gap> {
-    let parent = path.parent().ok_or(Gap::Outside)?;
-    let root = scan.roots()[locations.sources..]
-        .iter()
-        .find(|r| r.requested.as_os_str() == parent.as_os_str())
-        .ok_or(Gap::Outside)?;
-    let dir = root.node.ok_or(Gap::Missing)?;
-    let id = points
-        .find(path.as_os_str().as_encoded_bytes())
-        .ok_or(Gap::Missing)?;
-    let node = scan.node(id);
-
-    if node.parent() != Some(dir) || node.path().as_os_str() != path.as_os_str() {
-        return Err(Gap::Binding);
-    }
-
-    if node.kind() != Kind::File
-        || records.contains(&node.file_id())
-        || node.name_bytes().ends_with(b".desktop")
-    {
-        return Err(Gap::Target);
-    }
-
-    if node.state() != State::Scanned || !node.has_meta() {
-        return Err(Gap::Excluded);
-    }
-
-    Ok(id)
 }

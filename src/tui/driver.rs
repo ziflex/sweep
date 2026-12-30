@@ -3,7 +3,8 @@
 //!
 //! A generation is: target discovery (on the engine's
 //! pool via [`Engine::run_blocking`]) → [`Engine::spawn_scan`] (the scanner's
-//! own [`crate::scanner::ScanHandle`]) → basic volume lookups (pool again)
+//! own [`crate::scanner::ScanHandle`]) → optional application comparison
+//! (driver, bounded record I/O on the pool) → basic volume lookups (pool again)
 //! → optional estimates (one serial reader off the scanner pool). Every
 //! event carries its generation number; the application ignores events of a
 //! generation it has replaced, so a late result can never overwrite a newer
@@ -516,24 +517,20 @@ fn generation<P: Provider>(
             return out.send(failed("Application scan cancelled".into(), true));
         }
 
-        if let Err(message) = selected.check(&result) {
+        if let Err(message) = selected.check_request(&result) {
             return out.send(failed(message.into(), false));
         }
 
-        let scan = result.clone();
-        let selected = selected.clone();
-        let cancel = s.cancel.clone();
         let desktops = (env.platform == Platform::Linux)
             .then(|| (env.getenv)("XDG_CURRENT_DESKTOP").unwrap_or_default());
-        let index = engine.run_blocking(&s.cancel, move || {
-            Index::prepare(
-                &scan,
-                selected,
-                readers.applications.as_ref(),
-                desktops.as_deref().and_then(|s| s.to_str()),
-                &|| cancel.is_cancelled(),
-            )
-        });
+        let index = application_index(
+            engine,
+            &result,
+            selected.clone(),
+            readers.applications,
+            desktops,
+            &s.cancel,
+        );
 
         let index = match index {
             Ok(Some(index)) if !s.cancel.is_cancelled() => index,
@@ -610,6 +607,46 @@ fn generation<P: Provider>(
     true
 }
 
+fn application_index<P: Provider>(
+    engine: &Engine<P>,
+    result: &ScanResult,
+    selected: Locations,
+    reader: Option<ApplicationReader>,
+    desktops: Option<std::ffi::OsString>,
+    cancel: &CancelToken,
+) -> Result<Option<Index>, ScanError> {
+    let mut failure = None;
+
+    // Only one owned, bounded request can be left behind on cancellation.
+    // Keep the arena and partially assembled rows on the driver.
+    let mut observe = |request| {
+        let reader = reader.clone().ok_or(targets::ConfigError::Binding)?;
+        let stop = cancel.clone();
+        match engine.run_blocking(cancel, move || {
+            reader.observe(request, &|| stop.is_cancelled())
+        }) {
+            Ok(result) => result,
+            Err(error) => {
+                failure = Some(error);
+                Err(targets::ConfigError::Cancelled)
+            }
+        }
+    };
+
+    let index = Index::prepare(
+        result,
+        selected,
+        &mut observe,
+        desktops.as_deref().and_then(|s| s.to_str()),
+        &|| cancel.is_cancelled(),
+    );
+
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(index),
+    }
+}
+
 type Discovered = (Vec<PathBuf>, Vec<RootLabel>, RegistryContext);
 
 fn discover<P: Provider>(
@@ -651,4 +688,60 @@ fn discover<P: Provider>(
         })
         .unzip();
     Ok((roots, labels, locations))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::MemFs;
+    use std::time::Duration;
+
+    #[test]
+    fn a_cancelled_metadata_job_cannot_retain_the_scan() {
+        let wait = Duration::from_secs(10);
+        let text = "[Desktop Entry]\nType=Application\nName=Example\n";
+        let fs = Arc::new(MemFs::new());
+        fs.file("/apps/test.desktop", text.len() as u64, text.len() as u64);
+        let mut locations = Locations::suggested(Platform::Linux, None, &|_| None);
+        locations.clear();
+        locations.add("/apps".into(), false).unwrap();
+
+        let engine = Arc::new(Engine::new(fs.clone(), 3));
+        let mut releases = Vec::new();
+
+        for _ in 0..2 {
+            let opts = ScanOptions::new(locations.paths.to_vec());
+            let scan = Arc::new(engine.scan(&opts, &CancelToken::new(), None).unwrap());
+            let weak = Arc::downgrade(&scan);
+            let (entered, gate) = bounded(1);
+            let (release, blocked) = bounded(1);
+            releases.push(release);
+            let reader = fs.application_reader(move |_, _| {
+                entered.send(()).unwrap();
+                blocked.recv_timeout(wait).unwrap();
+                Ok(text.into())
+            });
+            let cancel = CancelToken::new();
+            let stop = cancel.clone();
+            let pool = engine.clone();
+            let selected = locations.clone();
+            let driver = std::thread::spawn(move || {
+                application_index(&pool, &scan, selected, Some(reader), None, &stop)
+            });
+            gate.recv_timeout(wait).unwrap();
+            cancel.cancel();
+            assert!(matches!(
+                driver.join().unwrap(),
+                Err(ScanError::Interrupted)
+            ));
+            assert!(
+                weak.upgrade().is_none(),
+                "blocked metadata read retained the arena"
+            );
+        }
+
+        for release in releases {
+            release.send(()).unwrap();
+        }
+    }
 }

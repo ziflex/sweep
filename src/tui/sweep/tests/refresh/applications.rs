@@ -71,16 +71,60 @@ fn inspection_never_requests_removal_and_projection_drops_visits() {
     t.chars("A");
     assert_ne!(t.app().mode, Mode::Applications);
     assert!(t.app().refreshing());
+    t.chars("1");
+    assert!(!t.render().contains("A to browse"));
     gate.release();
     assert!(t.settle());
     assert!(!Arc::ptr_eq(
         &old,
         t.app().applications.index.as_ref().unwrap()
     ));
+    assert!(t.render().contains("A to browse"));
     t.chars("A");
     let frame = t.render();
     assert!(
         frame.contains("No applications") && !frame.contains("Atlas"),
         "{frame}"
     );
+}
+
+#[test]
+fn mandatory_refresh_accepts_the_missing_last_application_location() {
+    let Case { mut t, fs, .. } = case(Behavior::Remove, false);
+    fs.mkdir_all("/apps/Atlas.app");
+    t.chars("OG");
+    t.key(KeyCode::Enter);
+    t.render();
+    t.chars("xa/apps");
+    t.key(KeyCode::Enter);
+    t.key(KeyCode::Right);
+    assert!(t.render().contains("[Scan]"));
+    t.key(KeyCode::Enter);
+    assert!(t.settle());
+    assert!(t.render().contains("Atlas.app"));
+    let before = t.app().result().unwrap().identity().clone();
+    t.key(KeyCode::Esc);
+    t.chars("1 ");
+    assert!(t.settle());
+    assert_eq!(t.app().selection.set, [node(&t, "/apps")].into());
+    let mut gate = blocked_at(&mut t, &fs, "/apps");
+    assert!(t.render().contains("2 confirmed removed"));
+    t.chars("1");
+    assert!(t.app().provisional());
+    gate.release();
+    assert!(t.settle());
+    assert!(!t.app().provisional(), "{}", t.render());
+    let fresh = t.app().result().unwrap();
+    assert_ne!(fresh.identity(), &before);
+    assert_eq!(fresh.roots()[0].status, crate::storage::RootStatus::Missing);
+    assert!(t.app().sweep.record.is_some());
+    t.chars("A");
+    let empty = t.render();
+    assert!(
+        empty.contains("No applications") && !empty.contains("Atlas.app"),
+        "{empty}"
+    );
+    t.key(KeyCode::Esc);
+    t.chars("O");
+    assert!(matches!(t.app().mode, Mode::Scope(_)));
 }

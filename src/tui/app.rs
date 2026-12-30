@@ -1181,6 +1181,12 @@ impl App {
             if let Err(reason) = proposal.check(&result) {
                 return self.retain_rescan(Some(reason));
             }
+        } else if let Scope::Applications(locations) = &self.request.scope
+            && let Err(reason) = locations.check(&result)
+        {
+            // An ordinary rescan must remain usable. A mandatory refresh
+            // above can legitimately find every explicit root missing.
+            return self.retain_rescan(Some(reason));
         }
 
         let show =

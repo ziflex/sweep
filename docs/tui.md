@@ -342,6 +342,9 @@ marks or Review selections. If the suggested directories or resolved paths
 change, check the revised preview and confirm again. A successful change
 clears both selections and opens the list. A failed or cancelled switch
 keeps the prior scan. A readable, empty directory counts as a result.
+If no selected directory is readable on an ordinary rescan, the previous
+list stays available. A required refresh after removal can instead report
+that all selected locations are missing.
 
 The list compares direct children of these directories. Ordinary scanning
 still measures the full trees. **S** reverses allocated size within each
@@ -410,6 +413,8 @@ AppImage format. The launcher itself never supplies a payload size.
 For matching [desktop IDs](https://specifications.freedesktop.org/desktop-entry/latest/file-naming.html)
 in these directories, the first has priority. A stale record never promotes
 a later one. A **Shadowed** declaration can still identify a separate file.
+When several records name one file, the list prefers an active declaration
+for its label and Details keeps every record in source order.
 An inaccessible earlier source can leave precedence uncertain.
 Nested launchers stay outside the list. When a directory in the same or an
 earlier source could supply the same ID (`org/atlas.desktop` and

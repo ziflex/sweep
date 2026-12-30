@@ -752,11 +752,15 @@ tui::sweep::tests::events::progress_of_a_superseded_review_is_dropped
 tui::sweep::tests::events::scope_confirmation_cannot_reuse_a_manual_preview
 tui::sweep::tests::events::scope_input_must_follow_the_first_matching_frame
 
+native application-driver The gated reader, real engine clock and driver thread exercise arena lifetime across cancellation in native and ASan runs.
+tui::driver::tests::a_cancelled_metadata_job_cannot_retain_the_scan
+
 native interactive-sweep Real scanner clock, TestBackend goldens and gated session workers require native runtime and ASan.
 tui::sweep::tests::a_delivered_resize_allows_a_fresh_choice
 tui::sweep::tests::a_waiting_resize_resets_the_choice_before_a_key_confirms_it
 tui::sweep::tests::refresh::age_edits_use_no_provider_reads_and_survive_mandatory_refresh
 tui::sweep::tests::refresh::applications::inspection_never_requests_removal_and_projection_drops_visits
+tui::sweep::tests::refresh::applications::mandatory_refresh_accepts_the_missing_last_application_location
 tui::sweep::tests::refresh::boundaries::aliased_file_removal_preserves_other_excluded_links
 tui::sweep::tests::refresh::boundaries::details_cannot_enter_review_from_the_provisional_frame
 tui::sweep::tests::refresh::boundaries::excluded_mark_cannot_expand_to_a_measured_tree

@@ -654,19 +654,28 @@ preview. A rescan keeps the confirmed locations and stops if a directory
 would resolve elsewhere. Ordinary scans keep their existing resolution
 rules. No record can supply a root, probe, command or additional scan.
 
-One cancellable job on the existing pool works from the finished arena.
-It looks only at direct source children. The scanner still covers the
-whole request with its normal boundaries, exclusions and worker count.
+The generation driver borrows the finished arena to enumerate candidates,
+parse records and prepare rows. Only direct source children qualify.
+The scanner still covers the whole request with its normal boundaries,
+exclusions and worker count. A covered root's materialized path must
+match the confirmed native spelling. A directory renamed during traversal
+cannot carry a source role to its new location.
 The job joins an absolute desktop target through the scan's entry points,
 checking its exact parent, spelling and kind. A bundle needs the exact
 scanned `Contents/Info.plist` and `Contents/MacOS` entries. The join
 keeps one measurement per node and every contributing source. Desktop
 IDs follow request order even when workers finish in a different order.
+After reading the bounded declarations, the driver checks each shared
+target once. A failed target observation invalidates all its associations.
+Each source record is checked separately.
 The [APP.0 cases](research/app0/README.md) explain the limits of those
 declarations.
 
 The native session supplies the [configuration reader's](targets.md#configuration-read-contract)
-descriptor operations. The application reader permits **zero** links.
+descriptor operations. The driver sends one path with its expected
+directory and file stamps to the fixed pool at a time. A cancelled read
+can occupy a worker until the kernel returns. It holds no scan or index.
+The application reader permits **zero** links.
 It checks the complete ancestry against the scan, including directories
 above each tree, birth evidence, conflicts and recorded Linux mount IDs.
 It opens only scanned regular metadata leaves, rechecks each descriptor
@@ -683,11 +692,13 @@ guarantee that a path will stay unchanged.
 | 1 MiB per record, 16 MiB across attempted reads, 262,144 path components across verified walks | Reject an oversized record. Stop discovery if a shared budget runs out. Each walk also respects the platform path limit and 512 directory steps. |
 | XML with up to 16,384 nodes and 32 nested values, desktop entries with up to 8,192 lines of at most 16 KiB | Reject unsupported structure, duplicate keys and ambiguous declarations. Keep only needed fields. |
 
-The job prepares escaped text and both allocated-size orders. The driver
+The driver prepares escaped text and both allocated-size orders. It
 publishes one event containing the scan and its index. Installation
 requires the active generation, matching locations and [scan identity](#scan-identity).
 Cancellation discards the pending comparison. Replacement and removal
 projection invalidate it and any temporary Explorer return position.
+An ordinary switch or rescan requires a readable location. A successful
+mandatory refresh can report every location missing after a removal.
 The state machine wraps only the active panel and pages through sources.
 Rendering reads prepared rows without queries, I/O or sorting.
 
@@ -1210,8 +1221,9 @@ pointer nodes):
   number of steps to the highest conflicting ancestor. Record incomplete
   chains separately because their observations cannot be aligned by depth.
   This sparse record preserves conflicts on a shared prefix without new
-  I/O, a second chain or a larger entry. Only Darwin temporary directory
-  review consults it. The private directory observation holds the
+  I/O, a second chain or a larger entry. Darwin temporary directory
+  review and [application discovery](#application-records) consult it.
+  The private directory observation holds the
   account-derived path, UID, system link identity, filesystem ID and
   strong prefix identities. The observation, conflict records and
   optional base for relative roots belong to one scan, count toward

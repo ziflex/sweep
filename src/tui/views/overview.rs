@@ -188,6 +188,7 @@ pub(super) fn active_scope(d: &Loaded) -> String {
 
     match &d.request.scope {
         Scope::Defaults => "Default targets".into(),
+        Scope::Applications(_) if d.projection.active() => "Applications".into(),
         Scope::Applications(_) => "Applications · A to browse".into(),
         Scope::Home(_) => "Home directory".into(),
         Scope::Paths(paths) if paths.len() == 1 => "Selected path".into(),

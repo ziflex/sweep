@@ -8,7 +8,7 @@ mod lifecycle;
 use super::*;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use sweep::platform::Platform::{self, Darwin, Linux};
 
 const USER: &str = "/user/applications";
@@ -68,6 +68,7 @@ struct Fixture {
     fs: Arc<MemFs>,
     records: Arc<Mutex<BTreeMap<PathBuf, String>>>,
     reads: Arc<Mutex<Vec<PathBuf>>>,
+    probes: Arc<AtomicUsize>,
 }
 
 impl Fixture {
@@ -78,6 +79,7 @@ impl Fixture {
             fs,
             records: Arc::default(),
             reads: Arc::default(),
+            probes: Arc::default(),
         }
     }
 
@@ -118,8 +120,13 @@ impl Fixture {
 
     fn start(&self, platform: Platform, workers: usize, mut cfg: Config) -> Harness {
         cfg.platform = platform;
+        let probes = self.probes.clone();
         let driver = DriverEnv {
             platform,
+            probe: Arc::new(move |_, _, _| {
+                probes.fetch_add(1, Ordering::SeqCst);
+                None
+            }),
             getenv: Arc::new(|key| match key {
                 "XDG_DATA_HOME" => Some("/user".into()),
                 "XDG_DATA_DIRS" => Some("/system".into()),

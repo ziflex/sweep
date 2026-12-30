@@ -188,8 +188,14 @@ fn rejected_records_never_open_and_rejected_targets_never_supply_sizes() {
     cfg.request.exclude = Exclude::new(&cfg.request.exclude_raw).unwrap();
     cfg.request.probe = true;
     let mut t = f.start(Linux, 2, cfg);
+    let probes = f.probes.load(Ordering::SeqCst);
+    assert!(
+        probes > 0,
+        "ordinary opt-in probes are the positive control"
+    );
     choose_files(&mut t);
     let frame = installed(&mut t);
+    assert_eq!(f.probes.load(Ordering::SeqCst), probes);
     assert!(frame.contains("0 measured · 10 unknown"), "{frame}");
     assert!(!frame.contains(['\x1b', '\u{202e}']), "{frame}");
     let mut reasons = Vec::new();
@@ -222,6 +228,10 @@ fn rejected_records_never_open_and_rejected_targets_never_supply_sizes() {
     assert_eq!(reads.len(), 7);
     assert!(reads.iter().all(|p| p.starts_with(SYSTEM)));
     assert!(!f.fs.opened().iter().any(|p| p.starts_with(b"/outside")));
+    drop(reads);
+    t.chars("r");
+    installed(&mut t);
+    assert_eq!(f.probes.load(Ordering::SeqCst), probes);
 }
 
 #[test]
@@ -409,4 +419,72 @@ fn unreported_birth_times_and_weak_ancestry_leave_only_an_observation() {
         );
         assert_eq!(f.counts().2, usize::from(weak.ends_with("MacOS/Atlas")));
     }
+}
+
+#[test]
+fn only_a_selected_outer_application_candidate_suppresses_helpers() {
+    let f = Fixture::new();
+    let source = "/staging.example.app";
+    let nested = "/staging.example.app/Atlas.app/Contents/Helpers";
+    f.bundle(&format!("{source}/Atlas.app"), "org.example.Atlas", 12, 512);
+    f.bundle(
+        &format!("{source}/Beacon.app"),
+        "org.example.Beacon",
+        2,
+        1024,
+    );
+    f.bundle(&format!("{nested}/Helper.app"), "org.example.Helper", 1, 16);
+    for roots in [
+        vec![source],
+        vec![nested, source],
+        vec![source, nested],
+        vec![nested],
+    ] {
+        let mut t = f.harness(Darwin, 2);
+        preview(&mut t);
+        t.chars("x");
+
+        for root in &roots {
+            add(&mut t, "a", root);
+        }
+
+        begin(&mut t);
+        let frame = installed(&mut t);
+        if roots == [nested] {
+            assert!(
+                frame.contains("1 measured") && frame.contains("Helper.app"),
+                "{frame}"
+            );
+        } else {
+            assert!(
+                frame.contains("2 measured")
+                    && frame.contains("Atlas.app")
+                    && frame.contains("Beacon.app")
+                    && !frame.contains("Helper.app"),
+                "{frame}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_primary_label_prefers_an_active_name_without_reordering_masked_sources() {
+    let f = Fixture::new();
+    f.fs.file("/opt/files/Current", 12, 12);
+    f.record(
+        "/user/applications/a.desktop",
+        "[Desktop Entry]\nHidden=true\n",
+    );
+    f.desktop(SYSTEM, "a", "Old", "/opt/files/Current");
+    f.desktop(SYSTEM, "b", "Current", "/opt/files/Current");
+    let mut t = f.harness(Linux, 3);
+    choose_files(&mut t);
+    let frame = installed(&mut t);
+    assert!(
+        frame.contains("Current · 2 refs") && !frame.contains("Old ·"),
+        "{frame}"
+    );
+    let evidence = assert_entry(&mut t, "/opt/files/Current", "file size");
+    assert!(evidence.contains("Shadowed by source 1 · Hidden=true"));
+    assert!(evidence.find("Name · Old").unwrap() < evidence.find("Name · Current").unwrap());
 }

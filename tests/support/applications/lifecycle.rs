@@ -22,16 +22,19 @@ struct Gate {
 }
 
 fn block(f: &Fixture, t: &mut Harness) -> Gate {
+    block_at(f, t, RECORD)
+}
+
+fn block_at(f: &Fixture, t: &mut Harness, blocked: &'static str) -> Gate {
     let (enter, entered) = bounded(1);
     let (release, await_release) = bounded(1);
     let (finished, stopped) = bounded(1);
     let records = f.records.clone();
     let first = AtomicBool::new(true);
     t.rt.set_application_reader(f.fs.application_reader(move |path, stop| {
-        assert_eq!(path, Path::new(RECORD));
         let text = records.lock().unwrap()[path].clone();
 
-        if first.swap(false, Ordering::SeqCst) {
+        if path == Path::new(blocked) && first.swap(false, Ordering::SeqCst) {
             enter.send(()).unwrap();
             await_release.recv_timeout(WAIT).unwrap();
             finished.send(stop()).unwrap();
@@ -248,6 +251,16 @@ fn unreadable_scope_retains_project_and_selections_but_empty_directory_is_usable
     assert!(installed(&mut t).contains("No applications"));
     assert_eq!(res(&t).roots().len(), 1);
     assert_eq!(res(&t).roots()[0].requested, Path::new("/empty"));
+
+    let previous = res(&t);
+    f.fs.remove("/empty");
+    t.chars("r");
+    let frame = installed(&mut t);
+    assert!(
+        frame.contains("Rescan failed") && frame.contains("No readable locations"),
+        "{frame}"
+    );
+    assert!(Arc::ptr_eq(&previous, &res(&t)));
 }
 
 #[test]
@@ -333,4 +346,111 @@ fn vanished_bundle_is_no_longer_reachable_after_rescan_or_a_scope_switch() {
     t.chars("A");
     assert_eq!(t.app().mode, Mode::Normal);
     assert_eq!(res(&t).roots()[0].requested, Path::new("/r"));
+}
+
+#[test]
+fn a_replaced_shared_target_invalidates_every_join_but_a_changed_source_only_its_own() {
+    const SECOND: &str = "/user/applications/second.desktop";
+    for workers in [1, 4] {
+        for replaced in [OLD, RECORD, SECOND] {
+            let f = atlas();
+            f.desktop(USER, "second", "Second", OLD);
+            f.desktop(USER, "unrelated", "Other", NEW);
+            let mut t = f.harness(Linux, workers);
+            let gate = block_at(&f, &mut t, SECOND);
+            choose_files(&mut t);
+            gate.entered.recv_timeout(WAIT).unwrap();
+
+            let size = if replaced == OLD {
+                60
+            } else {
+                f.records.lock().unwrap()[Path::new(replaced)].len() as u64
+            };
+
+            f.fs.replace_file(replaced, size);
+            gate.release.send(()).unwrap();
+            assert!(!gate.stopped.recv_timeout(WAIT).unwrap());
+            let frame = installed(&mut t);
+            assert_entry(&mut t, NEW, "file size");
+            t.chars("j");
+            if replaced == OLD {
+                assert!(
+                    frame.contains("1 measured · 2 unknown") && !frame.contains(OLD),
+                    "{frame}"
+                );
+                for _ in 0..2 {
+                    t.key(KeyCode::Enter);
+                    let info = t.render();
+                    assert!(
+                        info.contains("Changed or conflicting") && !info.contains(OLD),
+                        "{info}"
+                    );
+                    t.key(KeyCode::Esc);
+                    t.chars("j");
+                }
+            } else {
+                assert!(frame.contains("2 measured · 1 unknown"), "{frame}");
+                let info = assert_entry(&mut t, OLD, "file size");
+                assert!(
+                    info.contains("1 source record") && !info.contains(replaced),
+                    "{info}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_nested_desktop_source_must_keep_the_confirmed_spelling() {
+    for rename in [true, false] {
+        let f = Fixture::new();
+        f.fs.file("/tree/Atlas", 7, 7);
+        f.desktop("/tree/source", "atlas", "Nested", "/tree/Atlas");
+        f.desktop(SYSTEM, "atlas", "Lower", "/tree/Atlas");
+        let mut t = f.harness(Linux, 3);
+        let mut gate = f.fs.gate("/tree");
+        preview(&mut t);
+        t.chars("x");
+        add(&mut t, "a", "/tree/source");
+        add(&mut t, "a", SYSTEM);
+        add(&mut t, "f", "/tree");
+        begin(&mut t);
+        gate.entered.recv_timeout(WAIT).unwrap();
+
+        if rename {
+            f.fs.rename("/tree/source", "/tree/other");
+            let mut records = f.records.lock().unwrap();
+            let text = records
+                .remove(Path::new("/tree/source/atlas.desktop"))
+                .unwrap();
+            records.insert("/tree/other/atlas.desktop".into(), text);
+        }
+
+        gate.release();
+        let frame = installed(&mut t);
+        let info = assert_entry(&mut t, "/tree/Atlas", "file size");
+
+        if rename {
+            assert!(frame.contains("Priority ? · Lower"), "{frame}");
+            assert!(
+                info.contains("Precedence uncertain") && !info.contains("Nested"),
+                "{info}"
+            );
+            t.chars("c");
+            let coverage = t.render();
+            assert!(
+                coverage.contains("/tree/source") && coverage.contains("location changed"),
+                "{coverage}"
+            );
+        } else {
+            assert!(
+                info.contains("2 source records") && info.contains("Shadowed by source 1"),
+                "{info}"
+            );
+        }
+
+        let reads = f.reads.lock().unwrap();
+        assert_eq!(reads.len(), if rename { 1 } else { 2 });
+        assert!(!reads.iter().any(|p| p.starts_with("/tree/other")));
+    }
 }

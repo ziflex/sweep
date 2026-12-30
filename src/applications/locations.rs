@@ -1,7 +1,7 @@
 //! Frozen, ordered locations. A declaration can only point into this scope.
 
 use crate::platform::Platform;
-use crate::storage::{ScanResult, State};
+use crate::storage::{NodeId, ScanResult, State};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -157,7 +157,7 @@ impl Locations {
         }
     }
 
-    pub(crate) fn check(&self, scan: &ScanResult) -> Result<(), &'static str> {
+    pub(crate) fn check_request(&self, scan: &ScanResult) -> Result<(), &'static str> {
         if !self.can_scan()
             || !self
                 .paths
@@ -168,12 +168,28 @@ impl Locations {
             return Err("Unexpected application locations");
         }
 
-        if !scan.roots().iter().filter_map(|root| root.node).any(|id| {
-            let n = scan.node(id);
-            n.is_dir()
-                && (n.state() == State::Scanned
-                    || (n.state() == State::Unreadable && n.child_count() > 0))
-        }) {
+        Ok(())
+    }
+
+    /// A covered nested directory may have been matched by identity at a
+    /// different name. Its old role must never follow that rename.
+    pub(crate) fn confirmed_node(&self, scan: &ScanResult, index: usize) -> Option<NodeId> {
+        let id = scan.roots()[index].node?;
+        (scan.node(id).path().as_os_str() == self.paths[index].as_os_str()).then_some(id)
+    }
+
+    pub(crate) fn check(&self, scan: &ScanResult) -> Result<(), &'static str> {
+        self.check_request(scan)?;
+
+        if !(0..self.paths.len())
+            .filter_map(|i| self.confirmed_node(scan, i))
+            .any(|id| {
+                let n = scan.node(id);
+                n.is_dir()
+                    && (n.state() == State::Scanned
+                        || (n.state() == State::Unreadable && n.child_count() > 0))
+            })
+        {
             return Err("No readable locations");
         }
 

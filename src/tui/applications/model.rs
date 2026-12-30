@@ -1,8 +1,8 @@
-//! Build display strings on the driver pool. Only the current explanation
+//! Build display strings on the driver. Only the current explanation
 //! needs rewrapping when terminal dimensions change.
 
 use crate::applications::{
-    self, Declaration, Locations, Measurement, Priority, Reader, Reference, Row,
+    self, Declaration, Locations, Measurement, Observe, Priority, Reference, Row,
 };
 use crate::platform::Platform;
 use crate::storage::{NodeId, ScanIdentity, ScanResult};
@@ -25,11 +25,11 @@ impl Index {
     pub(in crate::tui) fn prepare(
         scan: &ScanResult,
         locations: Locations,
-        reader: Option<&Reader>,
+        observe: &mut Observe<'_>,
         desktops: Option<&str>,
         stop: &dyn Fn() -> bool,
     ) -> Option<Self> {
-        let catalog = applications::discover(scan, locations, reader, stop).ok()?;
+        let catalog = applications::discover(scan, locations, observe, stop).ok()?;
         let mut coverage = Vec::new();
         let mut gaps = catalog.limit.is_some();
         let mut metadata = 0;
@@ -215,14 +215,27 @@ fn measured_size(
 }
 
 fn label(row: &Row, path: &str) -> String {
+    // Display active names first without changing the evidence order.
     let declared = row
         .references
         .iter()
-        .find_map(|r| match r.declared.as_ref()? {
-            Declaration::Bundle(bundle) => bundle.name.as_deref(),
-            Declaration::Desktop(desktop) => desktop.name.as_deref(),
-        });
-    let label = declared.filter(|s| !s.is_empty()).map_or_else(
+        .filter_map(|reference| {
+            let name = match reference.declared.as_ref()? {
+                Declaration::Bundle(bundle) => bundle.name.as_deref(),
+                Declaration::Desktop(desktop) => desktop.name.as_deref(),
+            }?;
+
+            let rank = match reference.priority {
+                None | Some(Priority::First) => 0,
+                Some(Priority::Shadowed { .. }) => 2,
+                _ => 1,
+            };
+
+            (!name.trim().is_empty()).then_some((rank, name))
+        })
+        .min_by_key(|&(rank, _)| rank)
+        .map(|(_, name)| name);
+    let label = declared.map_or_else(
         || {
             row.path
                 .file_name()

@@ -10,6 +10,7 @@ mod plist;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use binding::Observe;
 pub use binding::Reader;
 pub(crate) use discover::discover;
 pub use locations::Locations;
