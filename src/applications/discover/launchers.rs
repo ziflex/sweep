@@ -159,7 +159,7 @@ fn target(
     records: &HashSet<FileId>,
 ) -> Result<NodeId, Gap> {
     let parent = path.parent().ok_or(Gap::Outside)?;
-    let root = scan.roots()[locations.sources..]
+    let root = scan.roots()[locations.files()]
         .iter()
         .find(|r| r.requested.as_os_str() == parent.as_os_str())
         .ok_or(Gap::Outside)?;

@@ -58,7 +58,7 @@ pub enum Scope {
     Home(PathBuf),
     /// Explicit paths (already `~`-expanded).
     Paths(Vec<PathBuf>),
-    /// Explicitly confirmed application sources and file locations.
+    /// Explicitly confirmed application sources, files and optional cache home.
     Applications(Locations),
 }
 
@@ -263,6 +263,11 @@ impl Driver {
         Locations::suggested(self.env.platform, self.env.home.path(), &*self.env.getenv)
     }
 
+    pub(super) fn include_caches(&self, mut locations: Locations) -> Locations {
+        locations.include_caches(self.env.home.path(), &*self.env.getenv);
+        locations
+    }
+
     /// Disconnects once the driver thread has ended.
     pub fn exited(&self) -> &Receiver<()> {
         &self.exited
@@ -457,7 +462,7 @@ fn generation<P: Provider>(
             {
                 return out.send(DriverEvent::RevisedApplications {
                     generation: g,
-                    locations: selected.resolved(paths),
+                    locations: selected.resolved(paths, env.home.path(), &*env.getenv),
                 });
             }
 

@@ -1,7 +1,10 @@
 //! The driver owns the joins. Only bounded observations go to the pool.
 //! A root's position in the request, never worker order, gives its priority.
 
+mod caches;
 mod launchers;
+
+pub(crate) use caches::Cache;
 
 use super::binding::{Access, Request};
 use super::{
@@ -31,6 +34,7 @@ pub(crate) fn discover(
             .collect(),
         locations,
         rows: Vec::new(),
+        caches: Vec::new(),
         ascending: Vec::new(),
         limit: None,
     };
@@ -56,6 +60,7 @@ pub(crate) fn discover(
 
     lookup.check()?;
     catalog.order(scan);
+    caches::collect(&mut catalog, &mut lookup)?;
     lookup.check()?;
     Ok(catalog)
 }

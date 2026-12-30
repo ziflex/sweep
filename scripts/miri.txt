@@ -3,6 +3,8 @@ applications::tests::only_top_level_typed_xml_fields_can_bind_a_main_file
 applications::tests::plist_rejects_resource_declarations_custom_entities_and_deep_input
 applications::tests::desktop_group_order_boolean_keys_and_literal_arguments_are_conservative
 applications::tests::proposals_never_resolve_relative_locations_against_the_project
+applications::tests::cache_home_is_opt_in_distinct_and_rechecked_after_source_edits
+applications::tests::missing_cache_home_or_a_full_proposal_never_substitutes_another_root
 
 A representation Sentinel labels, marker uniqueness and enum round trips protect compact representations.
 classify::index::tests::label_none_is_not_a_rule
@@ -718,6 +720,7 @@ native removal-fixtures Re-executes the test binary under Landlock and removes r
 execute::linux_fixtures::changed_folders_preserve_unrelated_work
 execute::linux_fixtures::changes_protection_and_interruption
 execute::linux_fixtures::direct_roots_verify_parent_before_first_effect
+execute::linux_fixtures::interactive_application_caches
 execute::linux_fixtures::interactive_changed_ancestor
 execute::linux_fixtures::interactive_native_sweep
 execute::linux_fixtures::interactive_permission_denial
@@ -761,6 +764,7 @@ native interactive-sweep Real scanner clock, TestBackend goldens and gated sessi
 tui::sweep::tests::a_delivered_resize_allows_a_fresh_choice
 tui::sweep::tests::a_waiting_resize_resets_the_choice_before_a_key_confirms_it
 tui::sweep::tests::refresh::age_edits_use_no_provider_reads_and_survive_mandatory_refresh
+tui::sweep::tests::refresh::applications::failed_cache_refresh_keeps_the_receipt_and_retry_only_rebuilds_evidence
 tui::sweep::tests::refresh::applications::inspection_never_requests_removal_and_projection_drops_visits
 tui::sweep::tests::refresh::applications::mandatory_refresh_accepts_the_missing_last_application_location
 tui::sweep::tests::refresh::boundaries::aliased_file_removal_preserves_other_excluded_links
@@ -843,6 +847,8 @@ tui::sweep::tests::remaining::mixed_failures_skip_whole_groups_and_restore_marks
 tui::sweep::tests::remaining::exclusions_require_fresh_input_and_report_separately
 tui::sweep::tests::remaining::global_failures_and_all_blocked_cannot_reduce
 tui::sweep::tests::remaining::scanner_panic_cannot_offer_a_subset
+tui::sweep::tests::remaining::caches::a_hidden_plugin_mark_and_a_covered_child_remain_part_of_the_ordinary_selection
+tui::sweep::tests::remaining::caches::seventeen_sockets_keep_the_same_five_operations_until_the_user_narrows_the_mark
 tui::sweep::tests::remaining::sockets::a_newer_edit_wins_over_a_cancelled_socket_review
 tui::sweep::tests::remaining::sockets::a_second_blocker_keeps_the_whole_group
 tui::sweep::tests::remaining::sockets::direct_and_socket_only_marks_never_enable_deletion

@@ -1250,6 +1250,8 @@ fn confirm(t: &mut crate::tui::Harness) {
 }
 const UI_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
 
+#[path = "../../tests/support/cache_removal.rs"]
+mod cache_removal;
 #[path = "../../tests/support/continuation.rs"]
 mod continuation;
 #[path = "../../tests/support/pipes.rs"]
@@ -1377,6 +1379,29 @@ fn interactive_changed_ancestor() {
         assert_eq!(fs::read(mark_path).unwrap(), b"original");
         assert_eq!(fs::read(other).unwrap(), b"independent");
     });
+}
+
+#[test]
+fn interactive_application_caches() {
+    supervise_with(
+        "execute::fixtures::interactive_application_caches",
+        sockets,
+        |base| {
+            for reader in [Reader::Bulk, Reader::Fstatat] {
+                cache_removal::run(
+                    base,
+                    |home| {
+                        let mut t = explorer(home, reader);
+                        t.rt.set_application_reader(crate::tui::driver::ApplicationReader::new(
+                            crate::platform::darwin::config::Native,
+                        ));
+                        t
+                    },
+                    |path| place_socket(reader, path),
+                );
+            }
+        },
+    );
 }
 
 #[test]

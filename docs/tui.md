@@ -337,6 +337,11 @@ Use **↑**/**↓** to read a long proposal.
   `~/bin` to measure files directly inside it. With no Files locations,
   launcher targets stay unresolved. Sweep never adds locations from a launcher.
 
+**C** toggles **Include caches** in this preview. It starts off. Enabling
+it adds a separate **Caches** location at the end, within the same limit
+of 64 locations. Scanning includes the full trees and can take time.
+The cache location alone supplies no application records or launcher targets.
+
 Choose **Scan** with **→** and press **Enter**. Cancel has focus if you have
 marks or Review selections. If the suggested directories or resolved paths
 change, check the revised preview and confirm again. A successful change
@@ -360,11 +365,12 @@ and profiles out of this comparison.
 | **i** | Read the full path, measurement, source records, declarations and gaps. Scroll with the arrows. **[** and **]** page through groups of eight sources. |
 | **Enter** | Reveal the measured entry in Explorer, temporarily clearing filters. On an unresolved row, open the explanation. |
 | **Esc** | Return from the visit to the same row, close a panel or leave the list. **A** reopens it within this scope without rescanning. |
+| **C** | Inspect a possible cache match. Use **[** and **]** to compare competing declarations. **Enter** reveals the measured cache. |
 | **c** | Inspect all locations, unread and skipped counts and discovery limits. |
 | **r** | Rescan the same locations. **Ctrl+C** keeps the previous comparison. |
 | **?** | Open local Help. The ordinary views retain **1** through **7**. |
 
-**Space** and **W** do nothing in this browser, including Details.
+**Space** and **W** do nothing anywhere in Applications.
 When you enter ordinary Explorer its normal controls apply. A removal
 invalidates the list until the [required refresh](#manual-sweep) succeeds.
 
@@ -424,6 +430,70 @@ masks lower entries. `NoDisplay` concerns menus. Details applies
 `OnlyShowIn` and `NotShowIn` in `XDG_CURRENT_DESKTOP` order.
 Names and IDs are declarations from the
 listed record. See the [read and discovery limits](architecture.md#application-records).
+
+#### Inspect a possible cache
+
+1. Open **O → Applications…**, press **C** and check the proposed
+   **Caches** path before choosing **Scan**. On macOS it is
+   `~/Library/Caches`. On Linux Sweep uses an absolute `XDG_CACHE_HOME`.
+   Unset, empty and relative values use `~/.cache`. The preview explains
+   an ignored relative override. If Sweep needs Home and cannot find it,
+   it shows a gap. It never uses the working directory as a substitute.
+2. Select an app and press **C** again. **i** opens application Details
+   and lowercase **c** shows coverage. Discovery off, an unsupported rule,
+   an absent entry and a path that could not be checked have different
+   explanations. An unreadable path has unknown size. A measured empty
+   directory can show **0 B** and an incomplete measurement shows **≥**.
+3. **Enter** on a measured match reveals that exact directory in Explorer,
+   even through a filter. Browse its children. **Esc** retraces the visit
+   to the same cache and source. Leave Applications to recover the earlier
+   Explorer position and filters. Navigation never changes marks.
+4. **r** rebuilds the comparison from the same scope and rechecks existing
+   marks by path and identity. Cancelling a rescan keeps the previous
+   comparison. **A** reopens Applications from ordinary browsing.
+
+The [supported rules](research/sources.md#application-cache-evidence) cover
+the standard Godot 4.5 editor layout. A [renamed macOS bundle](../tests/golden/tui-applications-caches-macos-140x30.txt)
+can suggest `~/Library/Caches/Godot` through its verified declaration.
+Two copies can point to the same directory. The
+[Linux example](../tests/golden/tui-applications-caches-linux-40x10.txt)
+uses an active `org.godotengine.Godot.desktop` entry with `Exec=godot %f`.
+It suggests `godot/` inside the selected cache home. Sweep neither searches
+for this command nor runs it. Installation size stays unknown. An eligible
+local launcher can also identify one measured file.
+
+A match cannot identify the writer. Several apps or copies may share a
+path. A portable layout or another session's settings may put files
+elsewhere. Cache measurements stay separate from the installation list
+and its sort order. Files may reappear. Removing them can disrupt running
+apps or lose work.
+
+#### Remove one download and keep the plugin
+
+Consider a cache containing `downloads/archive`, `plugins/example/keep`
+and 17 Unix sockets. The [Toolbox example](research/sources.md#application-cache-evidence)
+uses a test-only association. In a real session you can browse such a tree
+directly in Explorer. Sweep has no general Toolbox rule.
+
+* Close the app if appropriate. A socket name alone tells you nothing
+  about activity. **W** on the socket alone or on its enclosing folder
+  cannot authorize deleting the socket. Dismiss the review with **Esc**.
+* **s Review remaining** would propose **both** `downloads/` and
+  `plugins/` in this example. That is five operations, including the
+  plugin. Cancelling restores the folder mark if the scan and reduced
+  selection are unchanged.
+* To keep the plugin and both folders, explicitly unmark the parent and
+  any other entries. Mark only `downloads/archive` with **Space**. Check
+  **4 Selection** and press **W**. The review should show **1 entry · 1 root**
+  and the archive path. Hidden marks count. A marked directory includes
+  its descendants. Cancel if the review includes anything else.
+* **Enter** on **Cancel** keeps the mark. To permanently remove the file,
+  reopen **W**, press **→**, wait for **Delete** to show focus and press
+  **Enter**. Only [manual Sweep](execution.md#confirmation-boundary) can
+  perform the operation, subject to its platform, permission and live
+  checks. **V** recalls the receipt. Wait for the required refresh and
+  reopen **A** then **C** for current measurements. If refresh fails,
+  **r** retries the scan without repeating removal.
 
 ### Largest files and Selection
 
@@ -1162,7 +1232,12 @@ tick (250 ms, only while a scan runs) ────────┘
 * **Applications.** Only this scope requests [application records](architecture.md#application-records).
   Its scan and prepared rows arrive together. A cancelled lookup leaves
   the installed list intact. Replacing the scan drops its rows and any
-  temporary return position.
+  temporary return position. The [cache tests](../tests/support/applications/caches.rs)
+  compare several worker counts, native path spelling, redirects, gaps,
+  competing copies and an off-tree change of writer. The
+  [terminal tests](../tests/support/application_pty.rs) exercise both
+  terminal sizes and the [confined workflows](execution.md#reproduction)
+  verify the requested effects and survivors.
 * **Cancellation** goes through `ScanHandle::cancel`; the scanner contract
   (prompt return, blocked reads abandoned, pessimistic `not_scanned`) makes
   the partial result browsable within milliseconds

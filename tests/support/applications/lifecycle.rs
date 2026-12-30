@@ -8,6 +8,10 @@ const RECORD: &str = "/user/applications/atlas.desktop";
 const OLD: &str = "/opt/files/Old";
 const NEW: &str = "/opt/files/New";
 
+const EDITOR: &str = "org.godotengine.Godot";
+const ENTRY: &str = "/user/applications/org.godotengine.Godot.desktop";
+const CACHE: &str = "/home/u/.cache/godot";
+
 fn atlas() -> Fixture {
     let f = Fixture::new();
     f.fs.file(OLD, 60, 60).file(NEW, 70, 70);
@@ -519,4 +523,250 @@ fn a_redirected_parent_refuses_a_rescan_without_listing_or_suggesting_a_scope_ch
     t.chars("r");
     assert!(installed(&mut t).contains(OLD));
     assert!(!Arc::ptr_eq(&before, &res(&t)));
+}
+
+fn editor() -> Fixture {
+    let f = Fixture::new();
+    f.desktop(USER, EDITOR, "Editor", "godot %f");
+    f.fs.file(&format!("{CACHE}/file"), 12, 512);
+    f
+}
+
+fn start_editor(t: &mut Harness) {
+    preview(t);
+    t.chars("C");
+    begin(t);
+}
+
+#[test]
+fn a_cache_replacement_during_metadata_reads_cannot_inherit_the_join() {
+    for path in [CACHE, "/home/u/.cache", "/home/u"] {
+        let f = editor();
+        let mut t = f.harness(Linux, 2);
+        let gate = block_at(&f, &mut t, ENTRY);
+        start_editor(&mut t);
+        gate.entered.recv_timeout(WAIT).unwrap();
+        f.fs.rename(path, "/original");
+        f.fs.file(&format!("{CACHE}/file"), 12, 512);
+        gate.release.send(()).unwrap();
+        assert!(!gate.stopped.recv_timeout(WAIT).unwrap());
+        assert!(installed(&mut t).contains("Editor"));
+        t.chars("C");
+        let frame = t.render();
+        assert!(
+            frame.contains("Changed or conflicting") && frame.contains("Size unknown"),
+            "{frame}"
+        );
+        t.key(KeyCode::Enter);
+        assert_eq!(t.render(), frame);
+        assert!(t.app().selection.set.is_empty());
+        t.chars("r");
+        installed(&mut t);
+        t.chars("C");
+        assert!(t.render().contains("512 B allocated"));
+    }
+}
+
+#[test]
+fn cancelled_cache_rescan_keeps_the_panel_until_a_new_declaration_displaces_it() {
+    let f = editor();
+    let mut t = f.harness(Linux, 2);
+    start_editor(&mut t);
+    let old = receive_index(&mut t);
+    t.send(Msg::Driver(old.clone()));
+    installed(&mut t);
+    let current = res(&t);
+    t.chars("C");
+    let panel = t.render();
+    t.key(KeyCode::Enter);
+    assert_eq!(highlighted_path(&t), CACHE);
+    t.chars(" ");
+    t.key(KeyCode::Esc);
+    assert_eq!(installed(&mut t), panel);
+    let mark = t.app().selection.set.clone();
+    let gate = block_at(&f, &mut t, ENTRY);
+    t.chars("ry");
+    gate.entered.recv_timeout(WAIT).unwrap();
+    ctrl(&mut t, 'c');
+    let frame = installed(&mut t);
+    assert!(
+        frame.contains("Rescan cancelled") && frame.contains(CACHE),
+        "{frame}"
+    );
+    assert!(Arc::ptr_eq(&current, &res(&t)));
+    assert_eq!(t.app().selection.set, mark);
+    t.key(KeyCode::Enter);
+    assert_eq!(highlighted_path(&t), CACHE);
+    t.key(KeyCode::Esc);
+    f.desktop(USER, EDITOR, "Changed", "other --mode");
+    t.chars("ry");
+    let new = installed(&mut t);
+    assert!(new.contains("Changed") && !new.contains(CACHE), "{new}");
+    assert_eq!(t.app().selection.set, [node(&t, CACHE)].into());
+    gate.release.send(()).unwrap();
+    assert!(gate.stopped.recv_timeout(WAIT).unwrap());
+    t.send(Msg::Driver(old));
+    t.chars("C");
+    let unavailable = t.render();
+    assert!(unavailable.contains("No supported cache rule") && !unavailable.contains(CACHE));
+    t.key(KeyCode::Enter);
+    assert_eq!(t.render(), unavailable);
+    f.fs.remove(ENTRY);
+    f.fs.replace_dir(CACHE);
+    t.chars("ry");
+    assert!(installed(&mut t).contains("No applications"));
+    assert!(t.app().selection.set.is_empty());
+}
+
+#[test]
+fn edited_sources_keep_priority_but_redirected_caches_require_a_new_preview() {
+    let f = editor();
+    f.fs.file("/other/godot/only", 42, 4096);
+    let redirect = Arc::new(AtomicBool::new(false));
+    let flag = redirect.clone();
+    let mut t = f.with_cache_home(Linux, 2, config(&["/r"]), move || {
+        flag.load(Ordering::SeqCst).then(|| "/other".into())
+    });
+    t.chars(" ");
+    open_review(&mut t);
+    t.chars("A2");
+    assert!(t.settle());
+    let original = res(&t);
+    let marks = t.app().selection.set.clone();
+    let before = f.counts();
+    preview(&mut t);
+    t.chars("x");
+    add(&mut t, "a", USER);
+    t.chars("C");
+    let first = t.render();
+    assert!(
+        first.contains("Caches · /home/u/.cache") && first.contains("[Cancel]"),
+        "{first}"
+    );
+    redirect.store(true, Ordering::SeqCst);
+    begin(&mut t);
+    assert!(t.pump_until(WAIT, |a| matches!(a.mode, Mode::Scope(_))));
+    let revised = t.render();
+
+    for expected in ["Locations changed", "[Cancel]", "Caches · /other", USER] {
+        assert!(revised.contains(expected), "{expected}\n{revised}");
+    }
+
+    assert!(!revised.contains(SYSTEM));
+    assert_eq!(before, f.counts());
+    assert!(Arc::ptr_eq(&original, &res(&t)));
+    assert_eq!(t.app().selection.set, marks);
+    assert_eq!(t.app().review.selected(), 2);
+    let mut gate = f.fs.gate("/other");
+    begin(&mut t);
+    gate.entered.recv_timeout(WAIT).unwrap();
+    ctrl(&mut t, 'c');
+    gate.release();
+    assert!(t.settle());
+    assert!(Arc::ptr_eq(&original, &res(&t)));
+    assert_eq!(t.app().selection.set, marks);
+    assert_eq!(t.app().review.selected(), 2);
+    start_editor(&mut t);
+    installed(&mut t);
+    assert_eq!(t.app().review.selected(), 0);
+    assert!(t.app().selection.set.is_empty());
+    t.chars("C");
+    assert!(t.render().contains("/other/godot"));
+}
+
+#[test]
+fn the_same_paths_can_change_roles_only_through_a_new_scan() {
+    let f = editor();
+    let mut t = f.harness(Linux, 2);
+    preview(&mut t);
+    add(&mut t, "f", "/home/u/.cache");
+    begin(&mut t);
+    installed(&mut t);
+    let old = res(&t);
+    t.chars("C");
+    assert!(t.render().contains("discovery is off"));
+    t.key(KeyCode::Esc);
+    t.key(KeyCode::Esc);
+    start_editor(&mut t);
+    installed(&mut t);
+    assert!(!Arc::ptr_eq(&old, &res(&t)));
+    t.chars("C");
+    assert!(t.render().contains(CACHE));
+}
+
+#[test]
+fn cache_parents_require_reconfirmation_and_cannot_hide_a_mixed_location() {
+    for (target, plain) in [("/volume", true), ("/", false)] {
+        let f = editor();
+        f.fs.mkdir_all("/volume/user/godot")
+            .mkdir_all("/user/godot")
+            .symlink("/redirect", target);
+        let mut t = f.with_cache_home(Linux, 2, config(&["/r"]), || Some("/redirect/user".into()));
+        let before = f.counts();
+        let old = res(&t);
+        start_editor(&mut t);
+        assert!(t.pump_until(WAIT, |a| matches!(a.mode, Mode::Scope(_))));
+        let proposal = t.render();
+        let root = if plain { "/volume/user" } else { "/user" };
+        assert!(
+            proposal.contains("Locations changed") && proposal.contains("[Cancel]"),
+            "{proposal}"
+        );
+        assert!(proposal.contains(&format!("Caches · {root}")), "{proposal}");
+        assert_eq!(
+            proposal.contains("standard layout unsupported"),
+            !plain,
+            "{proposal}"
+        );
+        assert_eq!(f.counts(), before);
+        assert!(Arc::ptr_eq(&old, &res(&t)));
+        begin(&mut t);
+        installed(&mut t);
+        t.chars("C");
+        let frame = t.render();
+        assert!(frame.contains(&format!("{root}/godot")), "{frame}");
+        assert_eq!(frame.contains("Measured cache"), plain);
+        assert_eq!(frame.contains("coincides with data"), !plain);
+        t.key(KeyCode::Enter);
+
+        if plain {
+            assert_eq!(highlighted_path(&t), "/volume/user/godot");
+        } else {
+            assert_eq!(t.render(), frame);
+        }
+    }
+}
+
+#[test]
+fn a_full_preview_keeps_all_desktop_sources_until_a_slot_is_explicitly_freed() {
+    let f = Fixture::new();
+    let sources = (1..64)
+        .map(|i| format!("/root{i}"))
+        .collect::<Vec<_>>()
+        .join(":");
+    let env = DriverEnv {
+        platform: Linux,
+        getenv: Arc::new(move |key| match key {
+            "XDG_DATA_HOME" => Some("/user".into()),
+            "XDG_DATA_DIRS" => Some(sources.clone().into()),
+            _ => None,
+        }),
+        ..env()
+    };
+    let mut cfg = config(&["/r"]);
+    cfg.platform = Linux;
+    let mut t = Harness::new(Engine::new(f.fs.clone(), 2), cfg, env, 100, 20);
+    assert!(t.settle());
+    let counts = f.counts();
+    preview(&mut t);
+    t.key(KeyCode::End);
+    t.chars("C");
+    let frame = t.render();
+    assert!(frame.contains("64 locations maximum") && frame.contains("[ ] Include caches"));
+    assert!(frame.contains("64. Desktop · /root63/applications"));
+    t.chars("-C");
+    let frame = t.render();
+    assert!(frame.contains("[x] Include caches") && frame.contains("64. Caches · /home/u/.cache"));
+    assert!(frame.contains("63. Desktop · /root62/applications"));
+    assert_eq!(f.counts(), counts);
 }

@@ -90,13 +90,24 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, chooser: &Chooser) {
             let applications = proposal.locations();
 
             if let Some(locations) = applications {
-                let label = if locations.platform == crate::platform::Platform::Linux {
-                    " Desktop in order · f add file location"
+                let toggle = if locations.cache.is_some() {
+                    "[x]"
                 } else {
-                    " Direct .app folders · XML plists only"
+                    "[ ]"
                 };
 
-                lines[1] = Line::styled(label, t.plain());
+                let cost = " Scans full trees · can take time";
+
+                let detail = if w < 76 {
+                    ""
+                } else if locations.platform == crate::platform::Platform::Linux {
+                    " · Desktop in priority order · f add files"
+                } else {
+                    " · Direct .app folders · XML plists only"
+                };
+
+                lines[0] = Line::styled(format!(" C {toggle} Include caches"), t.badge());
+                lines[1] = Line::styled(format!("{cost}{detail}"), t.plain());
             }
 
             lines.push(Line::styled(
@@ -178,11 +189,11 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, chooser: &Chooser) {
                 } else if rows.len() > page {
                     format!(" ↑↓ {top} above · {remaining} below · Enter confirm")
                 } else if locations.platform == crate::platform::Platform::Linux
-                    && locations.sources == locations.paths.len()
+                    && locations.files().is_empty()
                 {
-                    " No files chosen · sizes unknown".into()
+                    " No files chosen · targets unresolved".into()
                 } else {
-                    " Enter confirm · direct children only".into()
+                    " Enter confirm · direct sources only".into()
                 };
 
                 lines.push(Line::styled(status, t.dim()));

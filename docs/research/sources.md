@@ -45,3 +45,40 @@ scope, lifecycle) and the releases it applies to (docs/policy.md,
 | `xdg-user-folders` | conventional | The well-known user folders (Desktop, Download, Documents, Music, Pictures, Videos) that `user-dirs.dirs` names; the xdg-user-dirs README calls them "well known" user directories, "like the desktop folder and the music folder" | — | That they hold the user's own files is their conventional role, as with `macos-conventions`; nothing here describes removal. |
 | `credential-files` | documented | Tool documentation for credential files (`.credentials.json`, `auth.json`, Cargo `credentials.toml`, Maven `settings-security.xml`) | current | Names only; contents are never read. |
 | `host-observation` | unverified | Names listed (metadata only) under the developer machine's Codex and Claude directories | 2026-12-08 | Used only in the research documents; no policy rests on it. |
+
+## Application cache evidence
+
+These [inspection rules](../tui.md#inspect-a-possible-cache) supply possible
+matches for a single scan. They grant no cleanup policy, ownership,
+regeneration or uninstall evidence. The supported layout comes from
+[Godot 4.5 editor data paths](https://docs.godotengine.org/en/4.5/tutorials/io/data_paths.html#editor-data-paths)
+(documented). The version identifies the rule's basis. Sweep cannot
+determine the running editor, its version or who wrote a directory.
+
+| Platform | Source-confirmed declaration | Fixed path and limits |
+|---|---|---|
+| macOS | Godot's [editor property list](https://github.com/godotengine/godot/blob/876b290332ec6f2e6d173d08162a02aa7e6ca46d/misc/dist/macos_tools.app/Contents/Info.plist#L15-L20) declares `org.godotengine.godot`. Require a verified APPL bundle, XML declaration and bound main file. | `Godot` below `~/Library/Caches`. A renamed copy qualifies. Similar names, a missing main file or an unverified property list do not. Several verified copies can share this one measurement. |
+| Linux | Godot's [desktop file](https://github.com/godotengine/godot/blob/876b290332ec6f2e6d173d08162a02aa7e6ca46d/misc/dist/linux/org.godotengine.Godot.desktop#L21-L24) is `org.godotengine.Godot.desktop` with `Exec=godot %f`. Require the first unambiguous declaration in the chosen priority order. | `godot` below the effective [XDG cache home](https://specifications.freedesktop.org/basedir/latest/). The shipped command stays unresolved. A local literal absolute target must bind to a file in a chosen Files location. Neither form establishes installation size. Hidden, shadowed, uncertain, D-Bus and Flatpak declarations cannot supply this host match. |
+
+Linux uses an absolute `XDG_CACHE_HOME` and otherwise `~/.cache`.
+An ignored relative override stays visible. No override comes from
+an application name or ID. A Flatpak ID or similarly named executable
+alone is insufficient. The browser never searches PATH or opens a
+launcher target for its contents.
+
+[Editor path selection](https://github.com/godotengine/godot/blob/876b290332ec6f2e6d173d08162a02aa7e6ca46d/editor/file_system/editor_paths.cpp#L160-L182)
+(source-confirmed) places a self-contained editor's cache inside
+`editor_data`. When data and cache homes coincide, the editor uses a
+subdirectory of the data directory. Sweep never expands the scope to
+look for either layout. It withholds the Linux candidate where the
+proposed or resolved cache home matches the data or configuration home.
+Other aliases, custom builds and different launch environments can go
+undetected. The [changed-writer experiment](app0/README.md#which-data)
+and [browser regression](../../tests/support/applications/caches.rs)
+show why the match stays tentative.
+
+[JetBrains Toolbox plugin packaging](https://www.jetbrains.com/help/toolbox-app/plugin-packaging.html)
+(documented) describes unpacked plugins under `JetBrains/Toolbox` in
+the cache tree. The archive, socket names and test declarations in the
+[selective removal fixture](../../tests/support/cache_removal.rs) are
+synthetic. There is no production Toolbox rule.

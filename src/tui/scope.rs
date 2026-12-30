@@ -285,6 +285,13 @@ impl Chooser {
         // Keep the previously visible path in view as its wrapping changes.
         let anchor = rows.iter().take(*top).map(String::len).sum::<usize>();
         let width = usize::from(size.0.clamp(views::MIN_WIDTH, 100) - 2);
+        let notes = proposal
+            .locations()
+            .and_then(|l| l.cache.as_ref())
+            .into_iter()
+            .flat_map(|cache| cache.notes())
+            .flat_map(|note| views::details::wrap(note, width));
+
         *rows = proposal
             .roots()
             .iter()
@@ -296,6 +303,7 @@ impl Chooser {
                     .map_or_else(String::new, |l| format!("{} · ", l.role(i)));
                 views::details::wrap(&format!("{}. {role}{path}", i + 1), width)
             })
+            .chain(notes)
             .collect();
         let mut bytes = 0;
         *top = rows
@@ -387,15 +395,35 @@ impl App {
     }
 
     pub(super) fn application_preview(&mut self, locations: Locations, revised: bool) {
-        if !revised
-            && !matches!(&self.mode, Mode::Scope(c) if c.page == Page::Menu && c.choice == Choice::Applications)
-        {
-            return;
+        if !revised {
+            let Mode::Scope(c) = &self.mode else { return };
+
+            match &c.page {
+                Page::Menu if c.choice == Choice::Applications && locations.cache.is_none() => {}
+                Page::Preview {
+                    proposal: Proposal::Applications(old),
+                    ..
+                } if locations.cache.is_some() => {
+                    let mut original = locations.clone();
+                    original.exclude_caches();
+
+                    if &original != old {
+                        return;
+                    }
+                }
+                _ => return,
+            }
         }
 
         let mut chooser = Chooser::new();
         chooser.choice = Choice::Applications;
+        let caches = locations.cache.is_some();
         chooser.preview(self, Proposal::Applications(locations), revised);
+
+        if caches && let Page::Preview { top, rows, .. } = &mut chooser.page {
+            *top = rows.len().saturating_sub(Chooser::height(self.size));
+        }
+
         self.mode = Mode::Scope(Box::new(chooser));
         self.invalidate_browsing_frame();
     }
@@ -460,7 +488,7 @@ impl App {
                 top,
                 ..
             } => match key.code {
-                Char(c @ ('a' | 'f' | 'x' | '-')) if proposal.locations().is_some() => {
+                Char(c @ ('a' | 'f' | 'x' | '-' | 'C')) if proposal.locations().is_some() => {
                     self.change_locations(&mut chooser, c);
                 }
                 Esc => {
@@ -478,8 +506,7 @@ impl App {
                     if *scan
                         && let (Some(next), Scope::Applications(active)) =
                             (proposal.locations(), &data.request.scope)
-                        && next.paths == active.paths
-                        && next.sources == active.sources
+                        && next.same_scope(active)
                     {
                         chooser.note = Some("Already active · A to browse, r rescan".into());
                         self.mode = Mode::Scope(chooser);
@@ -552,6 +579,15 @@ impl App {
         let mut locations = locations.clone();
 
         match action {
+            'C' if locations.cache.is_some() => locations.exclude_caches(),
+            'C' if locations.full() => {
+                chooser.note = Some("64 locations maximum · remove one first".into());
+                return;
+            }
+            'C' => {
+                self.effects.push(Effect::IncludeCaches(locations));
+                return;
+            }
             'x' => locations.clear(),
             '-' => locations.remove_last(),
             'f' if locations.platform != crate::platform::Platform::Linux => return,

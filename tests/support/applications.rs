@@ -1,5 +1,7 @@
 //! Applications through the same chooser, driver and scan as Explorer.
 
+#[path = "applications/caches.rs"]
+mod caches;
 #[path = "applications/evidence.rs"]
 mod evidence;
 #[path = "applications/lifecycle.rs"]
@@ -118,7 +120,17 @@ impl Fixture {
         self.start(platform, workers, config(&["/r"]))
     }
 
-    fn start(&self, platform: Platform, workers: usize, mut cfg: Config) -> Harness {
+    fn start(&self, platform: Platform, workers: usize, cfg: Config) -> Harness {
+        self.with_cache_home(platform, workers, cfg, || None)
+    }
+
+    fn with_cache_home(
+        &self,
+        platform: Platform,
+        workers: usize,
+        mut cfg: Config,
+        home: impl Fn() -> Option<std::ffi::OsString> + Send + Sync + 'static,
+    ) -> Harness {
         cfg.platform = platform;
         let probes = self.probes.clone();
         let driver = DriverEnv {
@@ -127,7 +139,8 @@ impl Fixture {
                 probes.fetch_add(1, Ordering::SeqCst);
                 None
             }),
-            getenv: Arc::new(|key| match key {
+            getenv: Arc::new(move |key| match key {
+                "XDG_CACHE_HOME" => home(),
                 "XDG_DATA_HOME" => Some("/user".into()),
                 "XDG_DATA_DIRS" => Some("/system".into()),
                 _ => None,

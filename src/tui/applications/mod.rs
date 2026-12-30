@@ -1,6 +1,7 @@
 //! An inspection mode over precomputed evidence. No mark or removal messages
 //! are accepted here, including when Details occupies only part of the screen.
 
+mod caches;
 mod model;
 pub use model::Index;
 
@@ -16,6 +17,10 @@ const HELP: &[&str] = &[
     "Applications · read-only",
     "↑↓ or j/k move · PgUp / PgDn page · Home / End",
     "S reverses allocated size. Unknowns stay last. Observed folders are separate from verified bundles.",
+    "C opens Caches. Enable Include caches with C in O → Applications… before scanning.",
+    "Inspect the possible match and its sources. Enter reveals only a measured path. Esc returns to Caches.",
+    "In Explorer, Space marks exactly the chosen entry. Check all marks in 4 Selection before W. A parent mark includes its contents.",
+    "Removing files may disrupt running apps. They may reappear.",
     "i opens Details. ↑↓ scroll. [ ] page through sources.",
     "Enter reveals the exact measured entry in Explorer. An unresolved launcher opens its explanation. Esc returns.",
     "c shows the locations checked and any gaps.",
@@ -30,6 +35,7 @@ pub(super) enum Page {
     #[default]
     List,
     Details,
+    Caches,
     Coverage,
     Help,
 }
@@ -69,6 +75,16 @@ impl Browser {
         self.item(self.cursor.index)
     }
 
+    pub fn cache_entry(&self) -> Option<crate::storage::NodeId> {
+        self.current()?.cache.as_ref()?.panel.entry
+    }
+
+    pub fn multiple_cache_sources(&self) -> bool {
+        self.current()
+            .and_then(|row| row.cache.as_ref())
+            .is_some_and(|link| link.panel.sources.len() > 1)
+    }
+
     pub fn height(size: (u16, u16)) -> usize {
         usize::from(size.1.saturating_sub(4)).max(1)
     }
@@ -95,6 +111,11 @@ impl Browser {
             Page::Help => {
                 for line in HELP {
                     push(line);
+                }
+            }
+            Page::Caches => {
+                if let Some(row) = self.current() {
+                    index.cache_lines(row, self.source, push);
                 }
             }
             Page::Coverage => {
@@ -133,10 +154,35 @@ impl Browser {
         self.lines = lines;
     }
 
+    fn change_source(&mut self, key: char, size: (u16, u16)) {
+        let Some(row) = self.current() else { return };
+
+        let last = if self.page == Page::Caches {
+            let Some(link) = &row.cache else { return };
+            link.panel.sources.len().saturating_sub(1)
+        } else {
+            row.references.len().saturating_sub(1) / REFERENCES_PER_PAGE
+        };
+
+        self.source = if key == '[' {
+            self.source.saturating_sub(1)
+        } else {
+            (self.source + 1).min(last)
+        };
+        self.scroll = 0;
+        self.layout(size);
+    }
+
     fn show(&mut self, page: Page, size: (u16, u16)) {
         self.page = page;
         self.scroll = 0;
-        self.source = 0;
+        self.source = match page {
+            Page::Caches => self
+                .current()
+                .and_then(|row| row.cache.as_ref())
+                .map_or(0, |link| link.source),
+            _ => 0,
+        };
         self.layout(size);
     }
 }
@@ -172,7 +218,12 @@ impl App {
     pub(super) fn return_to_applications(&mut self) {
         if let Some(origin) = self.applications.origin.take() {
             self.end_visit(*origin, Mode::Applications);
-            self.applications.show(Page::List, self.size);
+
+            if self.applications.page == Page::Caches {
+                self.applications.layout(self.size);
+            } else {
+                self.applications.show(Page::List, self.size);
+            }
         }
     }
 
@@ -230,22 +281,18 @@ impl App {
                 state.layout(self.size);
             }
             _ if page == Page::Help => {}
+            Char('C') if page == Page::Caches => state.show(Page::List, self.size),
+            Char('C') if state.current().is_some() => state.show(Page::Caches, self.size),
             Char('c') if page == Page::Coverage => state.show(Page::List, self.size),
             Char('c') => state.show(Page::Coverage, self.size),
             Char('i' | 'I') if page == Page::Details => state.show(Page::List, self.size),
-            Char('i' | 'I') if page == Page::List && state.current().is_some() => {
+            Char('i' | 'I')
+                if matches!(page, Page::List | Page::Caches) && state.current().is_some() =>
+            {
                 state.show(Page::Details, self.size);
             }
-            Char('[' | ']') if page == Page::Details => {
-                let Some(row) = state.current() else { return };
-                let last = row.references.len().saturating_sub(1) / REFERENCES_PER_PAGE;
-                state.source = if k.code == Char('[') {
-                    state.source.saturating_sub(1)
-                } else {
-                    (state.source + 1).min(last)
-                };
-                state.scroll = 0;
-                state.layout(self.size);
+            Char(key @ ('[' | ']')) if matches!(page, Page::Details | Page::Caches) => {
+                state.change_source(key, self.size);
             }
             Char('s' | 'S') if page == Page::List => {
                 state.ascending = !state.ascending;
@@ -253,10 +300,19 @@ impl App {
             }
             Enter | Right | Char('l') if page != Page::Coverage => {
                 let Some(row) = state.current() else { return };
-                let Some(id) = row.entry else {
+
+                let id = if page == Page::Caches {
+                    let Some(cache) = state.cache_entry() else {
+                        return;
+                    };
+                    cache
+                } else if let Some(id) = row.entry {
+                    id
+                } else {
                     state.show(Page::Details, self.size);
                     return;
                 };
+
                 let Some(data) = &self.data else { return };
 
                 if let Scope::Applications(locations) = &data.request.scope

@@ -13,10 +13,11 @@ use std::path::Path;
 #[derive(Debug)]
 pub struct Index {
     scan: ScanIdentity,
-    locations: Locations,
+    pub(super) locations: Locations,
     pub(in crate::tui) rows: Vec<Item>,
     pub(super) ascending: Vec<usize>,
     pub(super) coverage: Vec<String>,
+    pub(super) cache_hint: Vec<String>,
     pub(in crate::tui) summary: String,
     pub(in crate::tui) gaps: bool,
 }
@@ -72,20 +73,22 @@ impl Index {
             ));
         }
 
-        coverage.push("The list excludes external caches and profiles. Hard links count per path. Do not add these sizes to estimate freed space.".into());
-
         let measured = rows.iter().filter(|r| r.entry.is_some()).count();
         let summary = format!("{measured} measured · {} unknown", rows.len() - measured);
 
-        Some(Self {
+        let mut index = Self {
             scan: catalog.scan,
             locations: catalog.locations,
             rows,
             ascending: catalog.ascending,
             coverage,
+            cache_hint: Vec::new(),
             summary,
             gaps: gaps || metadata > 0,
-        })
+        };
+        index.prepare_caches(scan, catalog.caches, stop)?;
+        index.coverage.push("The list excludes external caches and profiles. Hard links count per path. Do not add these sizes to estimate freed space.".into());
+        Some(index)
     }
 
     pub(in crate::tui) fn matches(&self, scan: &ScanResult, locations: &Locations) -> bool {
@@ -104,6 +107,7 @@ pub(in crate::tui) struct Item {
     pub gap: bool,
     pub details: Vec<String>,
     pub references: Vec<Vec<String>>,
+    pub(super) cache: Option<super::caches::CacheLink>,
 }
 
 impl Item {
@@ -170,11 +174,12 @@ impl Item {
             gap: row.gap.is_some(),
             details,
             references,
+            cache: None,
         })
     }
 }
 
-fn measured_size(
+pub(super) fn measured_size(
     scan: &ScanResult,
     entry: Option<NodeId>,
     kind: &str,
@@ -323,6 +328,14 @@ fn explain(reference: &Reference, desktops: Option<&str>) -> Vec<String> {
                 lines.push(format!("Exec · {}", text::display(path.as_bytes())));
             }
 
+            if entry.godot_command {
+                lines.push("Exec · godot %f · unresolved".into());
+            }
+
+            if entry.flatpak {
+                lines.push("Flatpak declaration · host cache rule unavailable".into());
+            }
+
             if entry.no_display {
                 lines.push("NoDisplay=true · hidden from menus".into());
             }
@@ -356,6 +369,6 @@ fn explain(reference: &Reference, desktops: Option<&str>) -> Vec<String> {
     lines
 }
 
-fn display(path: &Path) -> String {
+pub(super) fn display(path: &Path) -> String {
     text::display(path.as_os_str().as_bytes())
 }

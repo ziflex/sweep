@@ -1,0 +1,30 @@
+ Applications · Caches  read-only
+ Possible match · may be shared · c info
+ Application · Atlas
+ Removal may disrupt running apps. Files may reappear.
+ Path · /home/u/Library/Caches/Godot
+ Measured cache · 262144 B allocated
+ Logical · 400 B
+ Traversal complete for this path
+ Rule · Verified bundle ID · Godot 4.5 standard editor layout
+ Writer unknown. The declaration cannot establish ownership.
+ 2 competing declarations · [ ] compare sources
+ Hard links count per path. Cache sizes stay separate from installation sizes.
+ Custom and self-contained layouts can differ. c shows coverage.
+
+ Selected · 1 of 2 · /Applications/Renamed.app
+ Source 1 · /Applications/Renamed.app/Contents/Info.plist
+ XML · CFBundlePackageType = APPL
+ CFBundleIdentifier · org.godotengine.godot
+ Main · Contents/MacOS/Atlas
+ Declared name · Atlas
+
+
+
+
+
+
+
+
+ 0 above · 0 below
+ ↑↓ scroll · Enter reveal · [ ] sources · ? help · Esc back

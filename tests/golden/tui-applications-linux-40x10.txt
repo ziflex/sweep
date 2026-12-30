@@ -7,4 +7,4 @@
 
 
  1/3  /opt/files/Beacon
- ↑↓ · i info · Enter · S sort · ? · Esc
+ ↑↓ i info C Caches Enter S sort ? Esc

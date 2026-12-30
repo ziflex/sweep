@@ -649,9 +649,16 @@ and scanner traversal retain their no-follow contract. See the
 The [application browser](tui.md#compare-applications) has a separate,
 explicit scope. The driver supplies a passive proposal from the session
 home and XDG environment. The user edits up to 64 ordered locations.
-The source count separates desktop directories from file directories.
-An edited source order stays fixed. On confirmation the driver rechecks
-unedited XDG suggestions and the scanner compares resolved path bytes
+On Linux, sources come first in desktop priority order, then any
+explicit file directories. An opt-in final **Caches** location has its
+own role on both platforms. It supplies neither records nor target files.
+With the toggle off, application discovery has its original locations and
+reads. Turning it on asks the driver for the session's cache suggestion
+without accessing the filesystem. Missing Home or an ignored override
+remains visible. A path can only take another role through a new preview
+and scan. An edited source order stays fixed. On confirmation the driver
+rechecks unedited XDG suggestions and the separate cache proposal, even
+after a source edit. The scanner compares resolved path bytes
 with the proposal before scheduling a listing. A difference returns a new
 preview. A rescan keeps the confirmed locations and stops if a directory
 would resolve elsewhere. Ordinary scans keep their existing resolution
@@ -674,6 +681,18 @@ Each source record is checked separately.
 The [APP.0 cases](research/app0/README.md) explain the limits of those
 declarations.
 
+After ordering the installation rows, the driver [matches fixed cache
+layouts](../src/applications/discover/caches.rs) to their verified
+declarations. It keeps references to each contributing row and source.
+Each layout costs one lookup, regardless of the number of copies.
+Discovery uses literal child names from the
+[source inventory](research/sources.md#application-cache-evidence) below
+the confirmed cache root. It follows the scan's own child edges and
+checks directory state and filesystem boundaries at each step. A
+separately scanned nested root cannot bridge a missing edge. The driver
+uses the existing component budget and cancellation checks. Neither a
+per-application traversal nor a second scanner is needed.
+
 The native session supplies the [configuration reader's](targets.md#configuration-read-contract)
 descriptor operations. The driver sends one path with its expected
 directory and file stamps to the fixed pool at a time. A cancelled read
@@ -685,7 +704,10 @@ It opens only scanned regular metadata leaves, rechecks each descriptor
 before and after the bounded read and rebinds the path afterwards.
 The measured main file or desktop target gets a metadata check, never a
 content read. The reader checks the record again before joining it to the
-target. Missing or inconsistent evidence leaves a gap. These checks
+target. A cache directory gets a metadata-only check through the same
+ancestry, identity, mode and mount checks. No cache payload is read.
+Its totals, including lower bounds and per-path hard links, come from the
+one scan. Missing or inconsistent evidence leaves a gap. These checks
 describe a sequence of observations. They confer no authority and cannot
 guarantee that a path will stay unchanged.
 
@@ -704,6 +726,16 @@ An ordinary switch or rescan requires a readable location. A successful
 mandatory refresh can report every location missing after a removal.
 The state machine wraps only the active panel and pages through sources.
 Rendering reads prepared rows without queries, I/O or sorting.
+
+Copies share one prepared cache explanation with separate source links.
+Cache sizes never feed application totals or ranking. A visit saves the
+ordinary Explorer position and filters, then reveals the exact node of
+the measured directory. An unavailable candidate has no visit target.
+The browser cannot mark a path or request removal. Once the user marks
+an entry in Explorer, the existing [manual selection and confirmation
+contract](execution.md#confirmation-boundary) applies to every mark.
+A projected result has no application index. Only a successful replacement
+scan can supply fresh cache measurements.
 
 ### Classification (`classify`)
 

@@ -238,6 +238,10 @@ impl Runtime {
                     Msg::ApplicationLocations(self.driver.application_locations()),
                     Instant::now(),
                 ),
+                Effect::IncludeCaches(locations) => self.app.update(
+                    Msg::ApplicationLocations(self.driver.include_caches(locations)),
+                    Instant::now(),
+                ),
                 Effect::Start {
                     generation,
                     request,

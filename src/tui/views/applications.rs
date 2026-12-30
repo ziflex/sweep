@@ -18,6 +18,7 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, content: Rect) -> L
     let title = match page {
         Page::List => "Applications",
         Page::Details => "Applications · Details",
+        Page::Caches => "Applications · Caches",
         Page::Coverage => "Applications · Coverage",
         Page::Help => "Applications · Help",
     };
@@ -37,7 +38,14 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, content: Rect) -> L
     ]);
     let gaps = if index.gaps { "gaps" } else { "scope" };
 
-    let context = if width >= 80 {
+    let context = if page == Page::Caches {
+        if browser.cache_entry().is_some() {
+            let hint = if index.gaps { "gaps" } else { "info" };
+            format!(" Possible match · may be shared · c {hint}")
+        } else {
+            " No measured cache · c coverage".into()
+        }
+    } else if width >= 80 {
         let action = if index.gaps {
             "c shows gaps"
         } else {
@@ -207,6 +215,7 @@ pub(super) fn hints(app: &App) -> Vec<Hint> {
         Page::List => vec![
             hint("↑↓ move").compact("↑↓"),
             hint("i Details").compact("i info").essential(),
+            hint("C Caches").essential(),
             hint(enter).compact("Enter").essential(),
             hint("S reverse").compact("S sort"),
             hint("c coverage").secondary(),
@@ -214,14 +223,23 @@ pub(super) fn hints(app: &App) -> Vec<Hint> {
             hint("? help").compact("?").essential(),
             back,
         ],
-        Page::Details => {
+        Page::Details | Page::Caches => {
+            let caches = app.applications.page == Page::Caches;
             let mut keys = vec![footer::scroll()];
 
-            if bound {
-                keys.push(hint("Enter reveal"));
+            if !caches {
+                keys.push(hint("C Caches").essential());
             }
 
-            keys.extend([hint("[ ] sources").secondary(), hint("? help"), back]);
+            if (caches && app.applications.cache_entry().is_some()) || (!caches && bound) {
+                keys.push(hint("Enter reveal").compact("Enter").essential());
+            }
+
+            if !caches || app.applications.multiple_cache_sources() {
+                keys.push(hint("[ ] sources").compact("[ ]"));
+            }
+
+            keys.extend([hint("? help").compact("?"), back]);
             keys
         }
         _ => vec![footer::scroll(), hint("PgUp/PgDn page"), back],

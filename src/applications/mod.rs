@@ -12,7 +12,7 @@ mod tests;
 
 pub(crate) use binding::Observe;
 pub use binding::Reader;
-pub(crate) use discover::discover;
+pub(crate) use discover::{Cache, discover};
 pub use locations::Locations;
 
 use crate::storage::{NodeId, ScanIdentity, ScanResult};
@@ -26,6 +26,7 @@ pub(crate) struct Catalog {
     pub rows: Vec<Row>,
     pub ascending: Vec<usize>,
     pub coverage: Vec<Coverage>,
+    pub caches: Vec<Cache>,
     pub limit: Option<Gap>,
 }
 
