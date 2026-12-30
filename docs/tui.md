@@ -641,10 +641,22 @@ permissions on one of these:
 
 Other providers and unsupported sessions show **Sweep unavailable** with
 the requirement. The snapshot can block an unsupported object, incomplete
-selection or protected path. Account, home, volume and current filesystem
-checks begin after confirmation. There is no override. Read the
+selection or protected path. After confirmation Sweep checks the live
+account, home, volume and filesystem. There is no override. Read the
 [protection tables and filesystem risks](execution.md#hard-protections)
 for your system before use.
+
+On Apple silicon a scan can also verify your [macOS temporary
+directory](execution.md#verified-macos-temporary-directory). Mark only
+the files or folders you want **inside** that directory. The directory
+itself, its parents, sibling caches and other accounts stay protected.
+Marking a protected parent also blocks any nested marks, even with
+**Review remaining**. If verification fails, a fresh scan is required
+to obtain new evidence. Setting `TMPDIR` cannot change this rule.
+If the first scan has finished and the directory check is still pending,
+press Ctrl+C to browse the scan with temporary items protected.
+Temporary files may still be in use. Close applications using them and
+check the exact names before confirming.
 
 1. **Mark ordinary entries.** Press Space in the explorer or another
    ordinary entry list. Open `4` to check the selection. Space or `-`
@@ -717,7 +729,9 @@ for your system before use.
    Tab to focus **Delete**, then press Enter after the new focus appears. ← or Tab
    pressed before that frame resets focus to **Cancel**. A resize
    resets the choice.
-4. **Follow progress.** After checking account and home protections, Sweep
+4. **Follow progress.** If a mark depends on the macOS temporary directory,
+   Sweep must verify it again before the first deletion in the entire batch.
+   Losing that binding stops further calls. After checking protections, Sweep
    verifies each folder's immediate contents on entry and checks each name
    before deleting it. If the [folder timestamps changed](execution.md#changed-folders)
    and Sweep can still verify its identity and surroundings, it skips
@@ -909,6 +923,7 @@ and [measured response times](performance.md#background-refresh).
 | Discovering | resolving target locations for classification and any default roots (environment, supported configuration and optional `--probe`) on the engine pool | cancel → Failed with a retry shortcut |
 | Scanning (resolving / traversing) | `scanner::Phase` from the progress snapshot | cancel → partial initial result; original retained for rescans |
 | Scanning (finalizing) | `ScanBuilder::finish`: bounded CPU, not interruptible | initial: message only; rescan: discard replacement when it arrives |
+| Scanning (complete) | macOS can still be checking the temporary directory | skip pending checks on the first scan or cancel the rescan |
 | Cancelling | cancellation sent; partial initial result or retained original follows promptly | quit at once (exit 130) |
 | Browsing | a result is shown; no scan running | quit |
 | Failed | an initial scan failed, or a post-removal refresh left a browsable view with sizes hidden | quit |

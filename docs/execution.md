@@ -61,8 +61,9 @@ None of these checks grants permission.
    The UI blocks changes until completion. Neither preparing nor
    cancelling the preview issues an operation.
 4. The executor checks the captured selection again before creating a
-   native backend. Account and home checks cover the request before
-   the first effect. Then Sweep verifies and deletes in one traversal.
+   native backend. Account, home and any required macOS temporary
+   directory checks cover the request before the first effect. Then
+   Sweep verifies and deletes in one traversal.
    A stop leaves earlier deletions in place. A changed or inaccessible branch can
    survive while other entries are deleted. Both warnings stay visible
    while scrolling. Each consumed step permits at most one
@@ -153,7 +154,7 @@ through the normal revision and accounting update. A fresh worker job
 recomputes the request, totals and warnings for exactly those marks from
 the same scan. The selection records each split folder with the marks
 that replace it. Preparation keeps the original home identity, enclosing
-path and root alias checks for it, and dispatch refuses a selection that
+path, temporary directory and root alias checks for it. Dispatch refuses a selection that
 does not name the same split folders. Only the reduced marks can supply
 removal steps. Skipped groups stay visible above the reduced review.
 Cancelling or leaving for Selection or Rescan restores the original
@@ -311,7 +312,8 @@ protected `/private/etc`. Applied on Linux, that table would allow
 |---|---|
 | Account | Reject root, differing real and effective user or group IDs, and unverifiable home identity. Obtain the account home from the user database independently of environment overrides. Protect the home by identity and path, including a selection enclosing it. |
 | Volume | Require a writable local APFS parent. Reject filesystem roots, mount points, device transitions, differing filesystem IDs, missing directory mount status and observed boundary changes. A separately selected entry inside a volume can use that volume as its own starting point. |
-| Core system trees | Reject `/System`, `/bin`, `/sbin`, `/dev`, `/private/etc`, `/private/var` and their descendants. Reject `/usr` and descendants except the `/usr/local` branch. |
+| Core system trees | Reject `/System`, `/bin`, `/sbin`, `/dev`, `/private/etc`, `/private/var` and their descendants, with the single exception below. Reject `/usr` and descendants except the `/usr/local` branch. |
+| Temporary directory | Only strict descendants of [this account’s verified temporary directory](#verified-macos-temporary-directory) can qualify under `/private/var`. Protect the directory itself, its ancestors, other accounts, sibling `C` and `0` trees, lookalikes and `/private/var/tmp`. |
 | Containers and system aliases | Reject `/`, `/Users`, `/Volumes`, `/Library`, `/Applications`, `/opt`, `/private`, `/private/tmp`, `/usr/local`, `/etc`, `/var` and `/tmp` themselves. Resolve scanned parents only by their verified spelling. |
 | Objects | Only regular files, symbolic links themselves and directories are supported. A FIFO, socket, device or unknown entry stops the whole request. |
 
@@ -346,14 +348,87 @@ synced data, application state and private documents. Neither a successful check
 deletion is advisable. There is no process exclusion or synchronization
 with another machine. Review the [residual risks](#residual-risks) before confirming.
 
-The blanket protection of `/private/var` also excludes per-user temporary
-caches under `/private/var/folders`. The veto on special objects can block
-an otherwise ordinary directory containing a socket.
-Both are conservative usability costs. Selecting individual supported
-siblings remains possible outside protected trees. The snapshot
-cannot establish current identity, membership or effective permissions.
-Mode bits alone cannot resolve ownership, group membership or ACLs.
-An access failure during inspection always stops execution.
+A special object such as a socket can block a whole folder. Selecting an
+individual supported sibling remains possible in an eligible location.
+The snapshot cannot establish current identity, membership or effective
+permissions. Mode bits alone cannot resolve ownership, group membership
+or ACLs. An access failure during inspection always stops execution.
+
+### Verified macOS temporary directory
+
+A temporary file may still be in use. Check the selection and close any
+applications using it. This exception only changes which marks can reach
+manual confirmation. It grants no authority to discovery, classification,
+Cargo Review or any other tool.
+
+**Account evidence.** Sweep supports one [published Darwin layout](https://github.com/apple-oss-distributions/Libc/blob/Libc-997.1.1/darwin/_dirhelper.c#L148-L209).
+It is an implementation convention and may change. With an ordinary UID
+and matching real and effective IDs, Sweep obtains the account UUID via
+[`mbr_uid_to_uuid`](https://github.com/apple-oss-distributions/Libinfo/blob/main/membership.subproj/membership.h#L106-L120).
+That function can synthesize a UUID even for a missing user. Sweep rejects
+the synthetic prefix, a null UUID, root and the invalid UID. It requires
+[`getpwuuid_r`](https://github.com/apple-oss-distributions/Libinfo/blob/main/lookup.subproj/pwd.h#L101-L108)
+to return a record for that UUID with the same UID. An error, truncated
+record, missing result or disagreement leaves the subtree protected.
+
+The [Darwin encoding](https://github.com/apple-oss-distributions/Libc/blob/Libc-997.1.1/darwin/_dirhelper.c#L49-L129)
+takes the UUID and four big-endian UID bytes, five bits at a time. The
+first two characters name the bucket, the remaining thirty the account
+directory. Sweep supports only the [unsuffixed `T` layout](https://github.com/apple-oss-distributions/Libc/blob/Libc-997.1.1/darwin/dirhelper_priv.h#L28-L39)
+and refuses a process with `DIRHELPER_USER_DIR_SUFFIX` set. It does not
+invoke dirhelper or `confstr(_CS_DARWIN_USER_TEMP_DIR)`. The latter
+[can create a missing directory](https://github.com/apple-oss-distributions/Libc/blob/main/gen/confstr.3#L87-L104)
+and [permits environment and shared-directory fallbacks](https://github.com/apple-oss-distributions/Libc/blob/main/gen/confstr.c#L211-L233).
+Neither `TMPDIR`, a path returned by a temporary directory API, an owner
+nor a label establishes this binding.
+
+**Existing directory.** Starting at a read-only descriptor for `/`, Sweep
+checks the root-owned `var` symlink by stored name, identity and exact
+target bytes `private/var`. It never traverses that link. The only path
+it opens for this check is `/private/var/folders/<bucket>/<user>/T`, one
+directory component at a time without following links. Each prefix must
+match its descriptor path byte for byte and have a strong device, inode
+and birth time. Root owns the prefixes through the bucket. The account
+owns the next directory and `T`. No prefix may grant group or other write
+bits. From `/private` through `T`, require one writable local APFS volume
+and explicit absence of mount points. The sealed root may be read-only.
+There is no search, repair, directory creation, write probe or listing of
+temporary contents to obtain this evidence.
+
+**One scan and one request.** The native explorer obtains this observation
+off the UI thread before publishing a relevant scan. Review matches all
+overlapping trees using materialized ancestors and the complete
+`root_parents` chain above each explicit root. Compare shared ancestors
+even on sibling routes, and compare a separately scanned tree with any
+placeholder in a covering listing. Every resolved tree shares at least
+`/` with the temporary directory. A gap in an ancestor chain, including
+one from a covered or duplicate root, prevents comparing the shared
+prefix. This disables the exception for that scan. A scan of `/` must
+also show the same `var` link.
+
+A disjoint descendant missing after refresh does not invalidate its
+surviving sibling. Only for this absence check, ignore redundant separators and
+`.` while keeping `..` unresolved. Relative roots keep the working
+directory used for resolution. An explicit root may use the system
+`/var` spelling only when its resolved path agrees with the verified
+spelling. Another enclosing link cannot redirect a temp selection.
+Sweep detects a route into the protected branch even after a `..` step.
+This lexical check can refuse a path but can never authorize one.
+Names match by native component without case folding. A protected outer
+mark blocks its whole group, including nested marks. An independent
+ordinary group can still qualify. A replacement scan must supply its
+own evidence.
+
+The confirmed request carries the observation only when a root or
+retained split folder depends on it. Before any effect, even on an ordinary
+mark that sorts first, Darwin checks the account, home, directory chain,
+volume, system link and enclosing paths for every dependent root. It
+repeats the account and directory comparison on every binding and after
+each returned call. An intact parent stamp never replaces these checks.
+A changed folder or denied call can continue only with the same evidence.
+Loss stops the request, preserves earlier outcomes and leaves a returned
+call uncertain if reconciliation failed. The [normal race limits](#residual-risks)
+still apply.
 
 ## Operation and cost
 
@@ -364,7 +439,9 @@ The live driver consumes this order once.
 
 1. Resolve the account and home. Check the home against the precomputed
    set of selected directory identities and check whether any effective
-   root encloses its canonical path. This requires no live selection walk.
+   root encloses its canonical path. Check any dependent [temporary
+   directory roots](#verified-macos-temporary-directory), including
+   retained split folders. This requires no live selection walk.
 2. On reaching a branch, open the parent read-only with
    `O_DIRECTORY | O_NOFOLLOW_ANY`. Verify identity, descriptor path
    and writable local APFS. At the first binding of an enclosing parent
@@ -372,7 +449,8 @@ The live driver consumes this order once.
    An ancestor bound earlier must also still have its last accepted stamp.
    A change in it can therefore stop later marks in its subfolders.
    On subsequent bindings, repeat the live checks for every epoch ancestor
-   even when the immediate parent has a cached stamp.
+   even when the immediate parent has a cached stamp. Under the temporary
+   directory, repeat strong ancestry and mount checks as well.
    Require the stored spelling via no-follow attributes. Record parent
    stamps only after verification, including for a standalone first file.
 3. Before changing a selected directory's contents, open it relative to
@@ -400,7 +478,9 @@ The live driver consumes this order once.
 The worklist, stamps, link tracking and report are bounded by reviewed
 entries. Membership uses binary search in the sorted arena and a temporary
 set for one directory. No per-file sibling listing is needed. At most
-three directory descriptors are held at once. Reopening a path costs work
+three directory descriptors are held at once. The fixed-depth temporary
+directory check uses at most two beside a held parent, after any child
+and listing have closed. Reopening a path costs work
 proportional to its depth and retains the scanner's path length limit.
 
 ### Linux operation
@@ -712,6 +792,20 @@ The supervisor checks sentinel identity and contents independently.
 Failure to launch or establish containment fails the test. Never rerun the
 operation without confinement. The portable driver tests use a synthetic
 arena and injected outcomes under [Miri](miri.md).
+
+The [temporary directory fixtures](../tests/support/darwin_temp.rs) run
+as `execute::fixtures::temporary::` under that same supervisor. Only test
+builds can relocate the protected tree inside the write grant and supply
+a synthetic account. With both readers, the same selection is refused
+without evidence, cancelled without a call, then confirmed in exact
+postorder. The tests verify identities and contents of surviving names,
+including links, plus refresh and replay. Separate cases exercise owner,
+spelling, missing paths, retained split guards, drift before and between
+calls, changed folders with three descriptors, real permission denials
+and failed postchecks. The [MemFs explorer cases](../src/tui/sweep/tests/remaining/temporary.rs)
+also cover spoofed `TMPDIR`, conflicting covered and separate roots,
+abandoning a blocked read, reduced review after evidence loss, surviving
+explicit roots and failed refresh. Use only the disposable fixtures for effects.
 
 `execute::fixtures::interactive_native_sweep` runs the real explorer
 runtime, both Darwin metadata backends and the interactive issuer inside

@@ -2,6 +2,13 @@
 //! backend that enforces it (`super::Native`). Preparation and every live
 //! binding consult that same value. The tables are portable data, so both
 //! are tested on any host. See docs/execution.md, *Hard protections*.
+mod temporary;
+
+pub(super) use temporary::Review;
+
+use super::Error;
+use crate::platform::user_temp::folders;
+use crate::storage::DarwinTemp;
 use std::path::Path;
 
 /// The path rules of one native removal backend. Never inferred from the
@@ -23,6 +30,28 @@ pub(crate) enum Protection {
 }
 
 impl Protection {
+    /// The sole exception to the static tables. Both review and the native
+    /// adapter must supply independently checked evidence for this path.
+    /// The return value records whether the request depends on that evidence.
+    pub(crate) fn check_path(self, path: &Path, temp: Option<&DarwinTemp>) -> Result<bool, Error> {
+        if !path.is_absolute() || path.file_name().is_none() {
+            return Err(Error::Protected);
+        }
+
+        if self == Self::Darwin && path.starts_with(folders(path)) {
+            return temp
+                .filter(|t| temporary::contains(t, path))
+                .map(|_| true)
+                .ok_or(Error::UnverifiedTemp);
+        }
+
+        if self.protected(path) {
+            return Err(Error::Protected);
+        }
+
+        Ok(false)
+    }
+
     /// Whether removing `p` itself is refused. A subtree rule also covers
     /// every descendant; a container rule covers only the entry. Paths are
     /// compared by component, byte for byte, without case folding.
@@ -61,6 +90,9 @@ fn darwin(p: &Path) -> bool {
             "/dev",
             "/private/etc",
             "/private/var",
+            // Unresolved spelling. Only the verified /private path can
+            // use the account exception.
+            "/var/folders",
         ]
         .iter()
         .any(|x| p.starts_with(x))

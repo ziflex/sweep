@@ -531,6 +531,39 @@ fn overlapping_roots_traversed_once() {
 }
 
 #[test]
+fn changing_ancestor_birth_does_not_duplicate_nested_traversal_or_totals() {
+    for workers in [1, 3] {
+        let fs = Arc::new(MemFs::new());
+        fs.file("/data/parent/tree/file", 12, 16)
+            .set_btime("/data/parent", 1);
+        let mut gate = fs.gate("/data");
+        let source = fs.clone();
+        let scan = std::thread::spawn(move || {
+            Engine::new(source, workers)
+                .scan(
+                    &opts(&["/data", "/data/parent/tree", "/data/parent/tree"]),
+                    &CancelToken::new(),
+                    None,
+                )
+                .unwrap()
+        });
+        gate.entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        fs.set_btime("/data/parent", 2);
+        gate.release();
+        let r = scan.join().unwrap();
+
+        assert_eq!(r.trees().len(), 1);
+        assert_eq!(r.roots()[1].status, RootStatus::Covered);
+        assert_eq!(r.roots()[2].status, RootStatus::Duplicate);
+        assert_eq!(r.roots()[1].node, r.roots()[2].node);
+        assert_eq!(r.node(find(&r, "/data/parent")).btime_ns(), 2);
+        assert_eq!(r.totals().files, 1);
+        assert_eq!(r.totals().logical, 12);
+        assert_eq!(fs.stats.opens.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+}
+
+#[test]
 fn overlapping_roots_case_insensitive() {
     let fs = sample_fs().case_insensitive();
     let r = run(fs, &["/data", "/DATA/SUB"], 2);

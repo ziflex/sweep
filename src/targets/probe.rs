@@ -393,9 +393,31 @@ mod tests {
 
     #[test]
     fn repeated_failing_probes_leak_no_descriptors_or_children() {
+        const CHILD: &str = "SWEEP_PROBE_FDS_CHILD";
+        const TEST: &str =
+            "targets::probe::tests::repeated_failing_probes_leak_no_descriptors_or_children";
+        const COMPLETE: &str = "probe descriptor checks completed";
+
         fn open_fds() -> usize {
-            std::fs::read_dir("/dev/fd").map(|d| d.count()).unwrap_or(0)
+            std::fs::read_dir("/dev/fd").unwrap().count()
         }
+
+        // /dev/fd covers the whole process. Concurrent PTY fixtures can
+        // open more descriptors than the leak threshold between samples.
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains(COMPLETE),
+                "{output:?}"
+            );
+            return;
+        }
+
         let before = open_fds();
         for i in 0..50 {
             let script = match i % 4 {
@@ -408,12 +430,13 @@ mod tests {
             assert_eq!(out, None, "{script}");
             assert!(reaped, "{script}");
         }
-        // Other tests in this binary open descriptors concurrently; a leak
-        // here would be one pipe per iteration (≥ 50).
+
+        // A leak here would be one pipe per iteration (≥ 50).
         let after = open_fds();
         assert!(
             after < before + 20,
             "descriptors grew from {before} to {after}"
         );
+        println!("{COMPLETE}");
     }
 }
