@@ -9,13 +9,13 @@ pub(crate) use temporary::fixture_temp;
 use super::{
     attributes::{self, LookupError},
     live::mount_status,
-    meta_from_stat, pipe_from_stat,
+    meta_from_stat, special_from_stat,
 };
 use crate::execute::{
     Attempt, Backend, BindingCheck, CheckSource, Error, InspectionFailure, Observation, Protection,
     Request, Step, check, component, parent_id, permission_denied, same_entry,
 };
-use crate::platform::{Meta, PipeEvidence};
+use crate::platform::{Meta, SpecialEvidence};
 use crate::scanner::CancelToken;
 use crate::storage::{AllocId, DarwinTemp, Node, NodeId, ScanResult};
 use rustix::fd::{AsRawFd, OwnedFd};
@@ -56,9 +56,9 @@ fn stat(fd: &OwnedFd) -> Result<Meta, Error> {
     fs::fstat(fd).map(|s| meta_from_stat(&s)).map_err(io)
 }
 
-fn entry(fd: &OwnedFd, name: &CStr) -> Result<(Meta, PipeEvidence), Error> {
+fn entry(fd: &OwnedFd, name: &CStr) -> Result<(Meta, SpecialEvidence), Error> {
     fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW)
-        .map(|s| (meta_from_stat(&s), pipe_from_stat(&s)))
+        .map(|s| (meta_from_stat(&s), special_from_stat(&s)))
         .map_err(io)
 }
 
@@ -197,7 +197,7 @@ fn checked_entry(
 ) -> Result<Meta, Error> {
     checkpoint()?;
 
-    let attrs = if n.pipe() == PipeEvidence::Fifo && n.nlink() > 1 {
+    let attrs = if n.special() == SpecialEvidence::Fifo && n.nlink() > 1 {
         pipe_link(fd, name, n.file_id().ino, &checkpoint)?;
         None
     } else {
@@ -214,13 +214,13 @@ fn checked_entry(
     };
 
     checkpoint()?;
-    let (m, pipe) = entry(fd, name)?;
+    let (m, special) = entry(fd, name)?;
 
     if m.dev != device {
         return Err(Error::Boundary);
     }
     if n.kind() != m.kind
-        || n.pipe() != pipe
+        || n.special() != special
         || n.object_id() != Some(object(m))
         || n.mode() != m.mode
         || attrs.is_some_and(|a| !attributes::matches_epoch(a, m))
@@ -487,10 +487,10 @@ impl Native {
         }
         check(cancel)?;
         *source = CheckSource::Entry;
-        let (last, pipe) = entry(&fd, &name)?;
+        let (last, special) = entry(&fd, &name)?;
 
         if object(last) != object(m)
-            || pipe != n.pipe()
+            || special != n.special()
             || last.kind != m.kind
             || stamp(last, vol) != stamp(m, vol)
             || last.nlink != m.nlink
@@ -518,7 +518,7 @@ impl Native {
             name,
             parent: parent.to_owned(),
             meta: last,
-            pipe,
+            special,
             expected,
             parent_key,
             volume: vol,
@@ -668,7 +668,7 @@ impl Native {
                 &CancelToken::new(),
             )?;
 
-            if fresh.pipe != b.pipe || !same_entry(fresh.meta, b.meta) {
+            if fresh.special != b.special || !same_entry(fresh.meta, b.meta) {
                 return Err(Error::Changed);
             }
 
@@ -790,20 +790,20 @@ struct Binding {
     name: CString,
     parent: PathBuf,
     meta: Meta,
-    pipe: PipeEvidence,
+    special: SpecialEvidence,
     expected: AllocId,
     parent_key: DirectoryKey,
     volume: [i32; 2],
 }
 
 fn observe(b: &Binding, n: Node<'_>) -> Observation {
-    let (m, pipe) = match entry(&b.fd, &b.name) {
+    let (m, special) = match entry(&b.fd, &b.name) {
         Err(Error::Io(libc::ENOENT)) => return Observation::Absent,
         Err(_) => return Observation::Unknown,
         Ok(m) => m,
     };
 
-    if object(m) != object(b.meta) || m.kind != b.meta.kind || pipe != b.pipe {
+    if object(m) != object(b.meta) || m.kind != b.meta.kind || special != b.special {
         return Observation::Changed;
     }
     // A failed rmdir can leave an epoch directory in place. Stat alone

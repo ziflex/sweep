@@ -5,7 +5,7 @@ use super::builder::{
     NONE, NodeRecord, ScanBuilder, name_of, path_bytes_of, path_of,
 };
 use super::{Issue, NodeId, RootConflict, RootRecord, RootStatus, State, Stats};
-use crate::platform::{FileId, Kind, PipeEvidence};
+use crate::platform::{FileId, Kind, SpecialEvidence};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::num::NonZeroU64;
@@ -276,9 +276,9 @@ impl ScanResult {
             root_parents,
             root_parent_epochs,
             boundary_hint,
-            pipe_hint,
+            special_hint,
             displaced,
-            pipe_placeholders,
+            special_placeholders,
             ..
         } = b;
         // Boundaries need a mount flag, an `other_filesystem` entry or a
@@ -331,12 +331,12 @@ impl ScanResult {
                     ino: r.ino,
                 };
                 if displaced.contains(&(id, r.btime)) || displaced.contains(&(id, 0)) {
-                    r.invalidate_pipe();
+                    r.invalidate_special();
                 }
             }
 
             if !r.contributes() {
-                if pipe_hint && r.kind() != Kind::Dir && r.flags & F_HAS_META != 0 {
+                if special_hint && r.kind() != Kind::Dir && r.flags & F_HAS_META != 0 {
                     ids.push((r.dev, r.ino, r.btime, pos as u32));
                     skipped_peers = true;
                 }
@@ -350,8 +350,8 @@ impl ScanResult {
         }
         ids.sort_unstable();
 
-        if pipe_hint {
-            check_pipe_peers(&mut nodes, &order, &ids, &pipe_placeholders);
+        if special_hint {
+            check_special_peers(&mut nodes, &order, &ids, &special_placeholders);
 
             if skipped_peers {
                 ids.retain(|p| nodes[order[p.3 as usize] as usize].contributes());
@@ -848,7 +848,7 @@ impl ScanResult {
 // The sorted observations include skipped entries for this check alone.
 // A distinct excluded name still requires a link. Matching placeholders
 // corroborate a separately seeded root. A mount can be an alias.
-fn check_pipe_peers(
+fn check_special_peers(
     nodes: &mut [NodeRecord],
     order: &[u32],
     ids: &[AllocationPosition],
@@ -866,7 +866,7 @@ fn check_pipe_peers(
 
             if !indices
                 .clone()
-                .any(|i| nodes[i].pipe() != PipeEvidence::None)
+                .any(|i| nodes[i].special() != SpecialEvidence::None)
             {
                 continue;
             }
@@ -882,11 +882,12 @@ fn check_pipe_peers(
                             && !placeholders.contains(&NodeId(i as u32)))
                 })
                 .count();
-            let consistent = !weak
+            let consistent = first.special().identified()
+                && !weak
                 && paths <= first.nlink as usize
                 && indices.clone().all(|i| {
                     let n = &nodes[i];
-                    n.pipe() == PipeEvidence::Fifo
+                    n.special() == first.special()
                         && n.flags & F_MODE_MISSING == 0
                         && n.nlink == first.nlink
                         && n.ctime == first.ctime
@@ -898,7 +899,7 @@ fn check_pipe_peers(
 
             if !consistent {
                 for i in indices {
-                    nodes[i].invalidate_pipe();
+                    nodes[i].invalidate_special();
                 }
             }
         }
@@ -1123,8 +1124,8 @@ impl<'a> Node<'a> {
     }
 
     /// No-follow evidence used only when the exact namespace type matters.
-    pub(crate) fn pipe(&self) -> PipeEvidence {
-        self.rec().pipe()
+    pub(crate) fn special(&self) -> SpecialEvidence {
+        self.rec().special()
     }
 
     /// Per-observation evidence, deliberately outside the allocation key.

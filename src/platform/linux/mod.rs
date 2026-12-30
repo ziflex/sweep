@@ -330,14 +330,14 @@ impl Provider for Linux {
                 .join(path)
         };
         let resolved = entry_path(&abs).map_err(|e| FsError::from_io(SysOp::Realpath, &e))?;
-        let (meta, _, pipe) = stat_record(&resolved)?.for_scan(&mut evidence.displaced)?;
+        let (meta, _, special) = stat_record(&resolved)?.for_scan(&mut evidence.displaced)?;
         let parent = resolved.parent().and_then(|p| stat_path(p).ok());
         // Linux looks names up byte for byte: the requested final component
         // is the stored one. Case-folded directories are not qualified.
         let name = resolved.file_name().map(|n| n.as_bytes().to_vec());
 
         evidence.parent_mount = parent.map(|(_, mount)| mount);
-        evidence.pipe = pipe;
+        evidence.special = special;
 
         Ok(Resolved {
             path: resolved,

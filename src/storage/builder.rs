@@ -13,7 +13,7 @@
 
 use super::result::{ScanInfo, ScanResult};
 use super::{AllocId, Issue, NodeId, RootConflict, RootRecord, State};
-use crate::platform::{FileId, Kind, Meta, PipeEvidence, Resolved};
+use crate::platform::{FileId, Kind, Meta, Resolved, SpecialEvidence};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -31,10 +31,11 @@ pub(crate) const F_MODE_MISSING: u8 = 1 << 4;
 pub(crate) const F_PARENT_NO_WRITE_BITS: u8 = 1 << 5;
 /// A second sighting stays uncharged even if its coverage becomes incomplete.
 const F_DIRECTORY_ALIAS: u8 = 1 << 6;
-const F_PIPE_UNVERIFIED: u8 = 1 << 7;
+const F_SPECIAL_UNVERIFIED: u8 = 1 << 7;
 
-/// Bit 3 of kind_state refines Other without changing the public kind.
-const FIFO: u8 = 1 << 3;
+/// Two private values of the low nibble refine the public Other kind.
+const FIFO: u8 = 5;
+const SOCKET: u8 = 6;
 const _: () = assert!((Kind::Other as u8) < FIFO);
 
 /// One entry. Field order minimises padding; size is pinned below.
@@ -58,7 +59,7 @@ pub(crate) struct NodeRecord {
     pub name_len: u16,
     pub dev: u16,
     pub mode: u16,
-    /// Kind and FIFO bit in the low nibble, [`State`] in the high nibble.
+    /// Kind in the low nibble, [`State`] in the high nibble.
     pub kind_state: u8,
     pub flags: u8,
 }
@@ -66,21 +67,26 @@ pub(crate) struct NodeRecord {
 impl NodeRecord {
     #[inline]
     pub fn kind(&self) -> Kind {
-        Kind::from_u8(self.kind_state & (FIFO - 1))
-    }
-
-    pub fn pipe(&self) -> PipeEvidence {
-        if self.flags & F_PIPE_UNVERIFIED != 0 {
-            PipeEvidence::Unverified
-        } else if self.kind_state & FIFO != 0 {
-            PipeEvidence::Fifo
-        } else {
-            PipeEvidence::None
+        match self.kind_state & 0x0f {
+            FIFO | SOCKET => Kind::Other,
+            kind => Kind::from_u8(kind),
         }
     }
 
-    pub fn invalidate_pipe(&mut self) {
-        self.flags |= F_PIPE_UNVERIFIED;
+    pub fn special(&self) -> SpecialEvidence {
+        if self.flags & F_SPECIAL_UNVERIFIED != 0 {
+            SpecialEvidence::Unverified
+        } else {
+            match self.kind_state & 0x0f {
+                FIFO => SpecialEvidence::Fifo,
+                SOCKET => SpecialEvidence::Socket,
+                _ => SpecialEvidence::None,
+            }
+        }
+    }
+
+    pub fn invalidate_special(&mut self) {
+        self.flags |= F_SPECIAL_UNVERIFIED;
     }
 
     #[inline]
@@ -145,13 +151,13 @@ pub struct ScanBuilder {
     /// more than one device was interned). Lets a scan without any skip
     /// that work.
     pub(crate) boundary_hint: bool,
-    /// Only scans with a pipe observation need to check its allocation peers.
-    pub(crate) pipe_hint: bool,
+    /// Only scans with a FIFO or socket observation need this peer check.
+    pub(crate) special_hint: bool,
     /// Conflicting observations lost to root coalescence or reader fallback.
     /// Neither these nor excluded placeholders add paths to the public group.
     pub(crate) displaced: HashSet<(FileId, i64)>,
     /// Excluded names also represented by separately requested roots.
-    pub(crate) pipe_placeholders: HashSet<NodeId>,
+    pub(crate) special_placeholders: HashSet<NodeId>,
 }
 
 impl ScanBuilder {
@@ -268,19 +274,29 @@ impl ScanBuilder {
         Ok(id)
     }
 
-    pub(crate) fn record_pipe(&mut self, id: NodeId, pipe: PipeEvidence) {
-        self.pipe_hint |= pipe != PipeEvidence::None;
+    pub(crate) fn record_special(&mut self, id: NodeId, special: SpecialEvidence) {
+        self.special_hint |= special != SpecialEvidence::None;
         let record = &mut self.nodes[id.index()];
 
-        match pipe {
-            PipeEvidence::None => {}
-            PipeEvidence::Fifo
-                if record.kind() == Kind::Other && record.flags & F_HAS_META != 0 =>
-            {
-                record.kind_state |= FIFO;
-            }
-            _ => record.invalidate_pipe(),
+        if special == SpecialEvidence::None {
+            return;
         }
+
+        if record.kind() != Kind::Other
+            || record.flags & F_HAS_META == 0
+            || (record.special() != SpecialEvidence::None && record.special() != special)
+        {
+            record.invalidate_special();
+            return;
+        }
+
+        let kind = match special {
+            SpecialEvidence::Fifo => FIFO,
+            SpecialEvidence::Socket => SOCKET,
+            _ => return record.invalidate_special(),
+        };
+
+        record.kind_state = (record.kind_state & 0xf0) | kind;
     }
 
     pub(crate) fn record_root_parent_mode(&mut self, root: NodeId, mode: u16) {

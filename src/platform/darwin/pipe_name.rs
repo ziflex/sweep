@@ -1,11 +1,11 @@
-//! Identify a requested hard link of a FIFO without opening the pipe.
+//! Identify a requested hard link of a FIFO or socket without opening it.
 //! APFS can report another link via realpath and named ATTR_CMN_NAME.
 //! Only root grouping uses a spelling comparison. Removal always requires
 //! the exact bytes of the reviewed name in its verified parent.
 
 use super::{
-    FileId, FsError, Meta, PipeEvidence, Resolved, RootEvidence, SysOp, corroborate_name, errno_of,
-    fstatat_name, meta_from_stat, verified_directory,
+    FileId, FsError, Meta, Resolved, RootEvidence, SpecialEvidence, SysOp, corroborate_name,
+    errno_of, fstatat_name, meta_from_stat, verified_directory,
 };
 use rustix::fs::{self, Dir};
 use std::ffi::{c_long, c_ulong, c_void};
@@ -21,7 +21,7 @@ pub(super) fn verify(
         // A changed parent or ambiguous match cannot identify a namespace
         // entry. Never guess which link should absorb another requested root.
         Err(e) if e == FsError::identity_changed() => {
-            evidence.pipe = PipeEvidence::Unverified;
+            evidence.special = SpecialEvidence::Unverified;
             evidence.displaced.push((root.meta.id(), root.meta.btime));
             return Err(e);
         }
@@ -38,7 +38,7 @@ fn stored(
     root: &Resolved,
     stale: &dyn Fn() -> bool,
     displaced: &mut Vec<(FileId, i64)>,
-) -> Result<(Vec<u8>, Meta, PipeEvidence), FsError> {
+) -> Result<(Vec<u8>, Meta, SpecialEvidence), FsError> {
     let unavailable = || FsError::os(SysOp::Readdir, libc::ENOENT);
     let directory = root.path.parent().ok_or_else(unavailable)?;
     let expected = root.parent.ok_or_else(unavailable)?;
@@ -95,7 +95,7 @@ fn stored(
     };
 
     // The parent check discarded a successful lookup. Neither identity
-    // gets to appear as an independent, uncontested pipe elsewhere.
+    // gets to appear as an independent, uncontested observation elsewhere.
     if again.id() != root.meta.id() || again.btime != root.meta.btime {
         displaced.push((again.id(), again.btime));
     }

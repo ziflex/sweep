@@ -2,7 +2,7 @@
 //! See docs/execution.md for the limits of live validation.
 #![forbid(unsafe_code)]
 
-use crate::platform::{ErrClass, Kind, PipeEvidence, SysOp};
+use crate::platform::{ErrClass, Kind, SpecialEvidence, SysOp};
 use crate::scanner::CancelToken;
 use crate::storage::{AllocId, DarwinTemp, Node, NodeId, ScanIdentity, ScanResult, State, locate};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -16,7 +16,7 @@ mod linux_fixtures;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod mount_paths;
 mod outcome;
-mod permissions;
+mod partition;
 mod protection;
 #[cfg(test)]
 mod tests;
@@ -57,6 +57,7 @@ pub(crate) enum Error {
     MountTable,
     Boundary,
     ReadOnlyDirectory,
+    Socket,
     Unsupported,
     Cancelled,
     Io(i32),
@@ -194,6 +195,8 @@ pub(crate) struct Finding {
 pub(crate) struct BlockedGroup {
     pub root: NodeId,
     pub findings: Vec<Finding>,
+    /// Intermediate directories between sockets and this mark, in tree order.
+    pub socket_parents: Vec<NodeId>,
     /// The reduced review contains siblings from inside this mark.
     pub split: bool,
 }
@@ -343,7 +346,7 @@ impl Request {
                     if root.is_dir()
                         || other.object_id() != root.object_id()
                         || other.kind() != root.kind()
-                        || other.pipe() != root.pipe()
+                        || other.special() != root.special()
                     {
                         return Err(Error::Changed.into());
                     }
@@ -408,7 +411,7 @@ impl Request {
                     });
                 }
                 if node.is_dir() {
-                    read_only |= permissions::blocks_contents(node);
+                    read_only |= partition::blocks_contents(node);
                     enter.push((order.len(), n));
                     stack.push((n, true));
                     stack.extend(node.children().rev().map(|child| (child, false)));
@@ -417,28 +420,28 @@ impl Request {
                 }
             }
 
-            // Structural blockers always keep their whole group. A mode
-            // observation must never hide a failed check deeper in the tree.
-            let mut split = false;
-
-            if findings.is_empty() && (read_only || root.parent_has_no_write_bits()) {
-                let before = remaining.len();
-                findings = permissions::partition(&scan, root, &mut remaining, cancel)?;
-                let added = remaining.len() - before;
-                sibling_roots += added;
-                split = added > 0;
-            }
-
-            if findings.is_empty() {
+            if findings.is_empty() && !read_only && !root.parent_has_no_write_bits() {
                 effective.push(id);
                 remaining.extend(marks.drain(..));
             } else {
                 marks.clear();
+                let before = remaining.len();
+                let socket_parents = partition::siblings(
+                    &scan,
+                    root,
+                    &mut findings,
+                    read_only,
+                    &mut remaining,
+                    cancel,
+                )?;
+                let added = remaining.len() - before;
+                sibling_roots += added;
                 findings.sort_by_cached_key(|f| locate::path_of(&scan, f.node));
                 groups.push(BlockedGroup {
                     root: id,
                     findings,
-                    split,
+                    socket_parents,
+                    split: added > 0,
                 });
             }
         }
@@ -661,8 +664,8 @@ fn validate(n: Node<'_>) -> Result<(), Error> {
         return Err(Error::Incomplete);
     }
 
-    match n.pipe() {
-        PipeEvidence::Fifo => {
+    match n.special() {
+        SpecialEvidence::Fifo | SpecialEvidence::Socket => {
             let id = n.file_id();
 
             if id.dev == 0
@@ -674,8 +677,8 @@ fn validate(n: Node<'_>) -> Result<(), Error> {
                 return Err(Error::Incomplete);
             }
         }
-        PipeEvidence::Unverified => return Err(Error::Incomplete),
-        PipeEvidence::None => {
+        SpecialEvidence::Unverified => return Err(Error::Incomplete),
+        SpecialEvidence::None => {
             if !matches!(n.kind(), Kind::File | Kind::Symlink | Kind::Dir) {
                 return Err(Error::Unsupported);
             }
@@ -690,6 +693,13 @@ fn validate(n: Node<'_>) -> Result<(), Error> {
     if n.parent().is_some() && !component(n.name_bytes()) {
         return Err(Error::Changed);
     }
+
+    // Only an otherwise complete observation permits reviewing siblings.
+    // A socket itself always fails preparation, including as a direct mark.
+    if n.special() == SpecialEvidence::Socket {
+        return Err(Error::Socket);
+    }
+
     Ok(())
 }
 
@@ -709,7 +719,7 @@ pub(crate) fn reviewed_epoch_entry(n: Node<'_>) -> bool {
 fn reviewed_directory(n: Node<'_>) -> Result<AllocId, Error> {
     let id = n
         .object_id()
-        .filter(|_| n.is_dir() && n.pipe() == PipeEvidence::None)
+        .filter(|_| n.is_dir() && n.special() == SpecialEvidence::None)
         .ok_or(Error::Incomplete)?;
     if id.weak() {
         if n.is_fs_boundary() {

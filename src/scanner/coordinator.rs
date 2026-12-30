@@ -2,7 +2,7 @@
 
 use super::pool::{Job, JobKind, Msg, ScanShared};
 use super::{CancelToken, Phase, Progress, ScanError, ScanOptions, Stall};
-use crate::platform::{ErrClass, FileId, FsError, Kind, Meta, PipeEvidence, Resolved, SysOp};
+use crate::platform::{ErrClass, FileId, FsError, Kind, Meta, Resolved, SpecialEvidence, SysOp};
 use crate::storage::{
     AllocId, ChildSpec, Issue, IssueOp, NodeId, RootRecord, RootStatus, ScanBuilder, ScanInfo,
     ScanResult, State,
@@ -92,7 +92,7 @@ struct RootState {
     requested: PathBuf,
     answered: bool,
     resolved: Option<Resolved>,
-    pipe: PipeEvidence,
+    special: SpecialEvidence,
     error: Option<FsError>,
     ancestors: Vec<super::pool::Ancestor>,
     parent_mount: Option<u64>,
@@ -235,7 +235,7 @@ impl<'a> Coordinator<'a> {
                 requested: r.clone(),
                 answered: false,
                 resolved: None,
-                pipe: PipeEvidence::None,
+                special: SpecialEvidence::None,
                 error: None,
                 ancestors: Vec::new(),
                 parent_mount: None,
@@ -461,7 +461,7 @@ impl<'a> Coordinator<'a> {
                 match result {
                     Ok(root) => {
                         r.resolved = Some(root);
-                        r.pipe = evidence.pipe;
+                        r.special = evidence.special;
                     }
                     Err(e) => r.error = Some(e),
                 }
@@ -504,11 +504,12 @@ impl<'a> Coordinator<'a> {
                 let prior = &self.roots[first];
 
                 if let Some(original) = &prior.resolved {
-                    let pipe = prior
-                        .pipe
-                        .reconcile(&original.meta, self.roots[i].pipe, &root.meta);
-                    self.roots[first].pipe = pipe;
-                    self.roots[i].pipe = pipe;
+                    let special =
+                        prior
+                            .special
+                            .reconcile(&original.meta, self.roots[i].special, &root.meta);
+                    self.roots[first].special = special;
+                    self.roots[i].special = special;
                 }
             } else {
                 names.insert(name.clone().into_boxed_slice(), i);
@@ -608,7 +609,7 @@ impl<'a> Coordinator<'a> {
         let id = self
             .b
             .add_tree(res.path.as_os_str().as_encoded_bytes(), &m, state)?;
-        self.b.record_pipe(id, self.roots[idx].pipe);
+        self.b.record_special(id, self.roots[idx].special);
 
         // A tree root has no arena parent. Retain only a complete, consistent
         // chain from resolution, never fill gaps with a later observation.
@@ -639,9 +640,9 @@ impl<'a> Coordinator<'a> {
         if m.kind == Kind::Dir {
             self.visited.insert(m.id(), id);
 
-            // A directly requested directory can become a pipe before its
+            // A directly requested directory can become a pipe or socket before its
             // covering listing. Do not schedule an open on that stale name.
-            if self.roots[idx].pipe == PipeEvidence::Unverified {
+            if self.roots[idx].special == SpecialEvidence::Unverified {
                 self.directory_error(id, FsError::identity_changed());
             } else {
                 self.frontier.push(Pending {
@@ -778,10 +779,11 @@ impl<'a> Coordinator<'a> {
                 let root = &mut self.roots[idx];
 
                 if let Some(res) = &root.resolved {
-                    root.pipe = listing.reconcile_root(name, &res.meta, root.pipe, error.is_none());
+                    root.special =
+                        listing.reconcile_root(name, &res.meta, root.special, error.is_none());
 
                     if let Some(id) = root.node {
-                        self.b.record_pipe(id, root.pipe);
+                        self.b.record_special(id, root.special);
                     }
                 }
             }
@@ -904,17 +906,17 @@ impl<'a> Coordinator<'a> {
                 self.b.add_issue(id, issue);
             }
             if e.error.is_none() {
-                self.b.record_pipe(id, e.pipe);
+                self.b.record_special(id, e.special);
 
                 // A matching excluded row will be seeded as its own
                 // tree. Count the name only once in the private check.
                 if d.state == State::Excluded
-                    && e.pipe == PipeEvidence::Fifo
+                    && e.special.identified()
                     && requested
                         .as_ref()
                         .is_some_and(|names| names.contains_key(listing.name(e)))
                 {
-                    self.b.pipe_placeholders.insert(id);
+                    self.b.special_placeholders.insert(id);
                 }
 
                 match d.state {
@@ -1095,7 +1097,7 @@ impl<'a> Coordinator<'a> {
             } else if let Some(res) = &r.resolved {
                 // A covered or duplicate root may now point to a different
                 // allocation. Its original observation still constrains peers.
-                if r.pipe == PipeEvidence::Unverified && res.meta.kind != Kind::Dir {
+                if r.special == SpecialEvidence::Unverified && res.meta.kind != Kind::Dir {
                     b.displaced.insert((res.meta.id(), res.meta.btime));
                 }
 

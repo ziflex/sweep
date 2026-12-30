@@ -394,18 +394,23 @@ pub struct Resolved {
     pub name: Option<Vec<u8>>,
 }
 
-/// Additional evidence for manual review. Only the native no-follow
-/// observation can distinguish a pipe from the other special objects.
+/// Private refinement of Kind::Other from no-follow metadata. Only a
+/// verified FIFO can be removed. A verified socket must stay in place.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub(crate) enum PipeEvidence {
+pub(crate) enum SpecialEvidence {
     #[default]
     None,
     Fifo,
-    /// Missing comparison fields or incompatible observations of a pipe.
+    Socket,
+    /// Missing comparison fields or incompatible observations.
     Unverified,
 }
 
-impl PipeEvidence {
+impl SpecialEvidence {
+    pub(crate) fn identified(self) -> bool {
+        matches!(self, Self::Fifo | Self::Socket)
+    }
+
     /// Reconcile two complete no-follow observations of the same name.
     /// Access time does not participate in manual removal. Missing or
     /// contrary evidence can withhold eligibility, never grant it.
@@ -428,7 +433,7 @@ impl PipeEvidence {
 #[derive(Debug, Default)]
 pub struct RootEvidence {
     pub(crate) parent_mount: Option<u64>,
-    pub(crate) pipe: PipeEvidence,
+    pub(crate) special: SpecialEvidence,
     /// Contrary identities survive even when the root lookup ultimately
     /// fails. They can only withhold eligibility from surviving peers.
     pub(crate) displaced: Vec<(FileId, i64)>,
@@ -439,7 +444,7 @@ pub struct RootEvidence {
 pub struct RawEntry {
     name_off: u32,
     name_len: u32,
-    pub(crate) pipe: PipeEvidence,
+    pub(crate) special: SpecialEvidence,
     /// Metadata; when `error` is set only `meta.kind` (from `d_type`) is valid.
     pub meta: Meta,
     pub error: Option<FsError>,
@@ -451,7 +456,7 @@ pub struct RawEntry {
 pub struct Listing {
     names: Vec<u8>,
     entries: Vec<RawEntry>,
-    pipe_hint: bool,
+    special_hint: bool,
     /// As for roots, a discarded observation can still contradict a peer.
     pub(crate) displaced: Vec<(FileId, i64)>,
 }
@@ -459,7 +464,7 @@ pub struct Listing {
 impl Listing {
     /// Appends an entry.
     pub fn push(&mut self, name: &[u8], meta: Meta, error: Option<FsError>) {
-        self.push_observed(name, meta, error, PipeEvidence::None);
+        self.push_observed(name, meta, error, SpecialEvidence::None);
     }
 
     pub(crate) fn push_observed(
@@ -467,18 +472,18 @@ impl Listing {
         name: &[u8],
         meta: Meta,
         error: Option<FsError>,
-        pipe: PipeEvidence,
+        special: SpecialEvidence,
     ) {
         // Names are bounded by NAME_MAX (255 bytes on APFS, 1023 UTF-8 bytes
         // at most anywhere); a listing would need 4 GiB of names to overflow.
         let name_off = u32::try_from(self.names.len()).unwrap_or(u32::MAX);
         let name_len = u32::try_from(name.len()).unwrap_or(u32::MAX);
         self.names.extend_from_slice(name);
-        self.pipe_hint |= pipe != PipeEvidence::None;
+        self.special_hint |= special != SpecialEvidence::None;
         self.entries.push(RawEntry {
             name_off,
             name_len,
-            pipe,
+            special,
             meta,
             error,
         });
@@ -493,7 +498,7 @@ impl Listing {
         self.names.clear();
         self.entries.clear();
         self.displaced.clear();
-        self.pipe_hint = false;
+        self.special_hint = false;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -521,13 +526,13 @@ impl Listing {
 
         self.entries.sort_unstable_by(|a, b| name(a).cmp(name(b)));
 
-        if self.pipe_hint {
+        if self.special_hint {
             // Directory mutation can repeat a name in different batches.
-            // Preserve the public rows, but do not offer an ambiguous pipe.
+            // Preserve the public rows, but withhold ambiguous evidence.
             for group in self.entries.chunk_by_mut(|a, b| name(a) == name(b)) {
-                if group.len() > 1 && group.iter().any(|e| e.pipe != PipeEvidence::None) {
+                if group.len() > 1 && group.iter().any(|e| e.special != SpecialEvidence::None) {
                     for e in group {
-                        e.pipe = PipeEvidence::Unverified;
+                        e.special = SpecialEvidence::Unverified;
                     }
                 }
             }
@@ -539,9 +544,9 @@ impl Listing {
         &mut self,
         name: &[u8],
         root: &Meta,
-        pipe: PipeEvidence,
+        special: SpecialEvidence,
         complete: bool,
-    ) -> PipeEvidence {
+    ) -> SpecialEvidence {
         let first = self.entries.partition_point(|e| self.name(e) < name);
         let count = self.entries[first..]
             .iter()
@@ -552,23 +557,23 @@ impl Listing {
         match rows {
             // Absence from a complete listing contradicts the earlier
             // lookup. An unread part of a directory proves no such thing.
-            [] if complete && pipe == PipeEvidence::Fifo => PipeEvidence::Unverified,
-            [] => pipe,
+            [] if complete && special.identified() => SpecialEvidence::Unverified,
+            [] => special,
             [entry] => {
-                entry.pipe = pipe.reconcile(root, entry.pipe, &entry.meta);
-                entry.pipe
+                entry.special = special.reconcile(root, entry.special, &entry.meta);
+                entry.special
             }
-            // Multiple generic rows can also contradict a requested pipe.
-            _ if pipe != PipeEvidence::None
-                || rows.iter().any(|r| r.pipe != PipeEvidence::None) =>
+            // Multiple generic rows can also contradict a requested type.
+            _ if special != SpecialEvidence::None
+                || rows.iter().any(|r| r.special != SpecialEvidence::None) =>
             {
                 for row in rows {
-                    row.pipe = PipeEvidence::Unverified;
+                    row.special = SpecialEvidence::Unverified;
                 }
 
-                PipeEvidence::Unverified
+                SpecialEvidence::Unverified
             }
-            _ => PipeEvidence::None,
+            _ => SpecialEvidence::None,
         }
     }
 
@@ -605,7 +610,7 @@ pub trait Provider: Send + Sync + 'static {
     }
 
     /// Preserve evidence from the same no-follow lookup. Default providers
-    /// cannot promote a generic special entry to a named pipe. A provider
+    /// cannot identify a named pipe or socket from Kind::Other. A provider
     /// that reads a directory for a scan-only check must poll `stale`.
     #[doc(hidden)]
     fn resolve_root_for_scan(
@@ -832,7 +837,7 @@ mod tests {
 
     #[test]
     fn repeated_pipe_observations_must_agree() {
-        use PipeEvidence::{Fifo, Unverified};
+        use SpecialEvidence::{Fifo, Socket, Unverified};
 
         let pipe = Meta {
             kind: Kind::Other,
@@ -847,6 +852,9 @@ mod tests {
             Fifo.reconcile(&pipe, Fifo, &Meta { atime: 9, ..pipe }),
             Fifo
         );
+        assert_eq!(Socket.reconcile(&pipe, Socket, &pipe), Socket);
+        assert_eq!(Socket.reconcile(&pipe, Fifo, &pipe), Unverified);
+        assert_eq!(Fifo.reconcile(&pipe, Socket, &pipe), Unverified);
 
         for other in [
             Meta { nlink: 2, ..pipe },
@@ -857,6 +865,7 @@ mod tests {
             Meta { ino: 5, ..pipe },
         ] {
             assert_eq!(Fifo.reconcile(&pipe, Fifo, &other), Unverified);
+            assert_eq!(Socket.reconcile(&pipe, Socket, &other), Unverified);
         }
 
         let mut listing = Listing::default();
@@ -865,13 +874,17 @@ mod tests {
         listing.push(b"p", pipe, None);
         listing.sort_by_name();
         assert_eq!(listing.len(), 3);
-        assert_eq!(listing.entries()[0].pipe, Unverified);
-        assert_eq!(listing.entries()[1].pipe, Unverified);
-        assert_eq!(listing.entries()[2].pipe, Fifo);
+        assert_eq!(listing.entries()[0].special, Unverified);
+        assert_eq!(listing.entries()[1].special, Unverified);
+        assert_eq!(listing.entries()[2].special, Fifo);
 
         listing.clear();
         assert_eq!(listing.reconcile_root(b"p", &pipe, Fifo, false), Fifo);
         assert_eq!(listing.reconcile_root(b"p", &pipe, Fifo, true), Unverified);
+        assert_eq!(
+            listing.reconcile_root(b"p", &pipe, Socket, true),
+            Unverified
+        );
 
         for _ in 0..2 {
             listing.push(b"p", pipe, None);
@@ -879,7 +892,7 @@ mod tests {
 
         listing.sort_by_name();
         assert_eq!(listing.reconcile_root(b"p", &pipe, Fifo, true), Unverified);
-        assert!(listing.entries().iter().all(|r| r.pipe == Unverified));
+        assert!(listing.entries().iter().all(|r| r.special == Unverified));
     }
 
     #[test]

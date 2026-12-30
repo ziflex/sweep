@@ -688,6 +688,7 @@ execute::tests::distinguish_failure_and_uncertain_success
 execute::tests::every_root_is_checked_before_the_first_step
 execute::tests::exact_namespace_and_postorder
 execute::tests::read_only_subtrees_preserve_home_checks_on_both_platforms
+execute::tests::socket_parents_preserve_home_checks_on_both_platforms
 execute::tests::foreign_empty_stale_and_revised_selections
 execute::tests::refuse_unreviewed_descendants_and_mounts
 execute::tests::protected_root_blocks_only_its_group_without_live_checks
@@ -721,6 +722,7 @@ execute::linux_fixtures::interactive_changed_ancestor
 execute::linux_fixtures::interactive_native_sweep
 execute::linux_fixtures::interactive_permission_denial
 execute::linux_fixtures::interactive_review_remaining
+execute::linux_fixtures::interactive_socket_review
 execute::linux_fixtures::later_replacement_keeps_confirmed_prefix_and_unattempted_suffix
 execute::linux_fixtures::mount_identity_transition
 execute::linux_fixtures::mount_lab_preserves_collisions
@@ -841,6 +843,12 @@ tui::sweep::tests::remaining::mixed_failures_skip_whole_groups_and_restore_marks
 tui::sweep::tests::remaining::exclusions_require_fresh_input_and_report_separately
 tui::sweep::tests::remaining::global_failures_and_all_blocked_cannot_reduce
 tui::sweep::tests::remaining::scanner_panic_cannot_offer_a_subset
+tui::sweep::tests::remaining::sockets::a_newer_edit_wins_over_a_cancelled_socket_review
+tui::sweep::tests::remaining::sockets::a_second_blocker_keeps_the_whole_group
+tui::sweep::tests::remaining::sockets::direct_and_socket_only_marks_never_enable_deletion
+tui::sweep::tests::remaining::sockets::fresh_confirmation_removes_only_the_displayed_siblings
+tui::sweep::tests::remaining::sockets::interrupted_refresh_cannot_repeat_a_confirmed_prefix
+tui::sweep::tests::remaining::sockets::overlapping_marks_keep_shared_parents_and_read_only_branches
 tui::sweep::tests::remaining::reduced_review_rejects_stale_membership_and_replies
 tui::sweep::tests::remaining::wrapped_exclusions_and_focus_survive_all_layouts
 tui::sweep::tests::remaining::post_confirmation_drift_never_reduces_again

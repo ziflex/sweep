@@ -5,7 +5,7 @@
 //! entry stays selected only if the new result has, at exactly the same
 //! path, an entry that is demonstrably the same object:
 //!
-//! * same kind, including the no-follow FIFO distinction within Other;
+//! * same kind, including no-follow FIFO and socket evidence within Other;
 //! * same `(device, inode, birth time)` ([`crate::storage::Node::object_id`]):
 //!   a reused inode number has a different birth time;
 //! * for a non-directory, the same parent directory `(device, inode)`
@@ -30,7 +30,7 @@
 //! revalidate the live filesystem.
 
 use super::locate;
-use crate::platform::{Kind, PipeEvidence};
+use crate::platform::{Kind, SpecialEvidence};
 use crate::storage::{AllocId, NodeId, RootRecord, RootStatus, ScanResult, State};
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
@@ -90,7 +90,7 @@ pub struct Dropped {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fingerprint {
     kind: Kind,
-    pipe: PipeEvidence,
+    special: SpecialEvidence,
     object: Option<AllocId>,
     /// Parent directory `(device, inode)` from the tree or root resolution.
     parent: Option<(u64, u64)>,
@@ -108,7 +108,7 @@ impl Fingerprint {
         };
         Fingerprint {
             kind: n.kind(),
-            pipe: n.pipe(),
+            special: n.special(),
             object: n.object_id(),
             parent: parent.map(|p| (p.dev, p.ino)),
             skipped: n.state().skipped(),
@@ -117,11 +117,12 @@ impl Fingerprint {
 
     /// Whether `new` is demonstrably the same object as `self`.
     pub fn check(&self, new: &Fingerprint) -> Result<(), Reason> {
-        if self.pipe == PipeEvidence::Unverified || new.pipe == PipeEvidence::Unverified {
+        if self.special == SpecialEvidence::Unverified || new.special == SpecialEvidence::Unverified
+        {
             return Err(Reason::Unverifiable);
         }
 
-        if self.kind != new.kind || self.pipe != new.pipe {
+        if self.kind != new.kind || self.special != new.special {
             return Err(Reason::Replaced);
         }
         let (Some(o), Some(n)) = (self.object, new.object) else {
@@ -572,12 +573,12 @@ mod tests {
 
     #[test]
     fn a_pipe_mark_needs_the_same_precise_type() {
-        let root = |pipe| {
+        let root = |special| {
             let mut b = ScanBuilder::new();
             let id = b
                 .add_tree(b"/channel", &m(Kind::Other, 4, 5), State::Scanned)
                 .unwrap();
-            b.record_pipe(id, pipe);
+            b.record_special(id, special);
             b.root_parents.insert(
                 id,
                 [AllocId {
@@ -590,22 +591,39 @@ mod tests {
             b.finish(vec![], ScanInfo::default())
         };
 
-        let pipe = root(PipeEvidence::Fifo);
-        let other = root(PipeEvidence::None);
-        let incomplete = root(PipeEvidence::Unverified);
+        let pipe = root(SpecialEvidence::Fifo);
+        let socket = root(SpecialEvidence::Socket);
+        let other = root(SpecialEvidence::None);
+        let incomplete = root(SpecialEvidence::Unverified);
         assert_eq!(
-            carry(&pipe, &["/channel"], &root(PipeEvidence::Fifo))
+            carry(&pipe, &["/channel"], &root(SpecialEvidence::Fifo))
                 .kept
                 .len(),
             1
         );
 
-        for (old, new) in [(&pipe, &other), (&other, &pipe)] {
+        assert_eq!(
+            carry(&socket, &["/channel"], &root(SpecialEvidence::Socket))
+                .kept
+                .len(),
+            1
+        );
+
+        for (old, new) in [
+            (&pipe, &other),
+            (&other, &pipe),
+            (&socket, &pipe),
+            (&pipe, &socket),
+            (&socket, &other),
+            (&other, &socket),
+        ] {
             assert_eq!(reasons(&carry(old, &["/channel"], new)), [Reason::Replaced]);
         }
 
         for (old, new) in [
             (&pipe, &incomplete),
+            (&socket, &incomplete),
+            (&incomplete, &socket),
             (&incomplete, &pipe),
             (&incomplete, &incomplete),
         ] {

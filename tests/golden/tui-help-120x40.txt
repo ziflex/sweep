@@ -28,7 +28,7 @@
           │                    opens a group, Esc goes back)                                                 │
           │ Space              mark ordinary entries · - removes marks in Selection                          │
           │ W                  Sweep selected entries · review before permanent deletion (outside Review)    │
-          │ s when blocked     review remaining · skip blocked folders and all marks inside                  │
+          │ s when blocked     review remaining · keep sockets, read-only subtrees and their parents         │
           │ V                  last Sweep report · Enter/Esc back · 1 Overview                               │
           │ In report          1 or Enter opens Overview immediately · Esc back · q quit                     │
           │ x / r              stop refresh (also Ctrl+C) / retry the same scan after a stop or failure      │

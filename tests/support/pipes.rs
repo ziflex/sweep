@@ -82,7 +82,7 @@ pub(super) fn interactive(base: &Path, explore: impl Fn(&Path) -> crate::tui::Ha
         for i in [0, 3] {
             let n = original.node(order[i]);
             assert_eq!(n.kind(), Kind::Other);
-            assert_eq!(n.pipe(), PipeEvidence::Fifo);
+            assert_eq!(n.special(), SpecialEvidence::Fifo);
         }
 
         for &i in marks {
@@ -166,7 +166,7 @@ pub(super) fn remaining(
     let home = tmp.path();
     let blocked = home.join("git-shadow");
     let nested = blocked.join("nested");
-    let unsupported = nested.join("socket");
+    let kept = nested.join("socket");
     let pipe = nested.join("pipe");
     let hidden = blocked.join(".hidden");
     let other = home.join("git-shadow-copy");
@@ -175,7 +175,7 @@ pub(super) fn remaining(
     let sentinel = home.join("unselected");
     fs::create_dir_all(&nested).unwrap();
     fs::create_dir(&other).unwrap();
-    socket(&unsupported);
+    socket(&kept);
     fifo(&pipe);
     fifo(&channel);
 
@@ -183,13 +183,15 @@ pub(super) fn remaining(
         fs::write(p, b"original").unwrap();
     }
 
-    let survivors = [&blocked, &nested, &unsupported, &pipe, &hidden, &sentinel];
+    let survivors = [&blocked, &nested, &kept, &sentinel];
     let original = survivors.map(|p| identity(p));
     let mut t = explore(home);
     t.resize(190, 36);
     let before = t.app().result().unwrap().clone();
     let generation = t.app().generation;
-    let order = [&channel, &target, &other].map(|p| {
+    // Roots use byte order: the '-' in git-shadow-copy precedes '/'.
+    let removals = [&channel, &target, &other, &hidden, &pipe];
+    let order = removals.map(|p| {
         before
             .entry_points()
             .find(p.as_os_str().as_bytes())
@@ -204,18 +206,19 @@ pub(super) fn remaining(
     assert!(t.pump_until(UI_WAIT, |a| a.sweep_blocked()));
     let screen = t.render();
     assert!(
-        screen.contains("1 blocked · 1 remaining") && screen.contains("nested/socket"),
+        screen.contains("4 selected · 3 to review") && screen.contains("nested/socket"),
         "{screen}"
     );
     t.chars("s");
     assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
     let screen = t.render();
     assert!(
-        screen.contains("3 entries · 1 root · 1 named pipe")
+        screen.contains("5 entries · 3 roots · 2 named pipes")
             && screen.contains(WARNING)
             && screen.contains("Skipped groups")
-            && screen.contains("Skipped folder")
-            && !screen.contains("Selected folder"),
+            && screen.contains("Kept parent")
+            && screen.contains("git-shadow/.hidden")
+            && screen.contains("git-shadow/nested/pipe"),
         "{screen}"
     );
     assert_eq!(fs::read(&target).unwrap(), b"original");
@@ -224,33 +227,36 @@ pub(super) fn remaining(
     assert!(t.settle());
     let screen = t.render();
     assert!(
-        screen.contains("3 confirmed removed")
+        screen.contains("5 confirmed removed")
             && screen.contains("git-shadow-copy/output")
             && screen.contains("git-shadow-copy/channel")
             && screen.contains("Skipped groups")
-            && screen.contains("Skipped folder")
+            && screen.contains("Kept parent")
             && screen.contains("nested/socket"),
         "{screen}"
     );
     let r = t.app().sweep_receipt();
     assert_eq!(r.request.order(), order);
-    assert_eq!(r.attempts().len(), 3);
+    assert_eq!(r.request.roots(), [order[2], order[3], order[4]]);
+    assert_eq!(r.attempts().len(), 5);
     assert_eq!(
-        fs::symlink_metadata(&other).unwrap_err().kind(),
-        std::io::ErrorKind::NotFound
+        r.counts(),
+        Counts {
+            removed: 5,
+            ..Counts::default()
+        }
     );
-    assert_eq!(original, survivors.map(|p| identity(p)));
-    assert!(
-        fs::symlink_metadata(&unsupported)
-            .unwrap()
-            .file_type()
-            .is_socket()
-    );
-    assert!(fs::symlink_metadata(&pipe).unwrap().file_type().is_fifo());
 
-    for p in [&hidden, &sentinel] {
-        assert_eq!(fs::read(p).unwrap(), b"original");
+    for p in removals {
+        assert_eq!(
+            fs::symlink_metadata(p).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
     }
+
+    assert_eq!(original, survivors.map(|p| identity(p)));
+    assert!(fs::symlink_metadata(&kept).unwrap().file_type().is_socket());
+    assert_eq!(fs::read(&sentinel).unwrap(), b"original");
 
     assert_ne!(t.app().result().unwrap().identity(), before.identity());
     assert_eq!(t.app().generation, generation + 1);

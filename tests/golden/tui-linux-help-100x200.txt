@@ -38,7 +38,7 @@
 │                    opens a group, Esc goes back)                                                 │
 │ Space              mark ordinary entries · - removes marks in Selection                          │
 │ W                  Sweep selected entries · review before permanent deletion (outside Review)    │
-│ s when blocked     review remaining · skip blocked folders and all marks inside                  │
+│ s when blocked     review remaining · keep sockets, read-only subtrees and their parents         │
 │ V                  last Sweep report · Enter/Esc back · 1 Overview                               │
 │ In report          1 or Enter opens Overview immediately · Esc back · q quit                     │
 │ x / r              stop refresh (also Ctrl+C) / retry the same scan after a stop or failure      │
@@ -86,6 +86,9 @@
 │ Future times pass newer-only filters. Modification times cannot establish last access, use or    │
 │ whether to delete.                                                                               │
 │ Only an explicitly confirmed manual Sweep permanently deletes entries.                           │
+│ Local programs may use Unix sockets to communicate. Sweep keeps sockets and their parent folders.│
+│ When offered, s reviews all eligible siblings, including hidden items. Check the deletion order. │
+│ Cancel restores your marks.                                                                      │
 │ Pause builds and file syncing before deleting. Changes can make Sweep delete a different file.   │
 │ If a denied entry is verified to remain, Sweep keeps its branch and can still delete other       │
 │ confirmed entries.                                                                               │
@@ -93,9 +96,6 @@
 │ Unfinished marks stay only if verified at the same path. Check 4 then D for drops. Sweep never   │
 │ retries deletion automatically.                                                                  │
 │ Cargo Review stays read-only.                                                                    │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │

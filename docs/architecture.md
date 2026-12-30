@@ -277,13 +277,14 @@ the requested name.
    `duplicate`. Examples include APFS case and normalization aliases and
    directory firmlinks. Distinct hard links are not duplicates. On APFS
    `realpath` can [return a sibling's spelling](accounting.md#hard-links-and-file-identity)
-   for a multiply linked FIFO. During a scan, stream the verified parent's
+   for a multiply linked FIFO. Apply the same precaution to sockets.
+   During a scan, stream the verified parent's
    entries, prefer an exact byte match and otherwise require one equivalent
    name with the same inode. Recheck no-follow metadata and the parent
    stamp. Ambiguity fails root resolution. This extra parent read uses
    constant space in the number of entries and checks cancellation between
    reads. If listing is denied, retain the successful stat with the
-   requested spelling and withhold removal evidence. Standalone roots
+   requested spelling and withhold the type evidence for review. Standalone roots
    keep their requested path. `Engine::resolve` never lists the parent.
 3. A root whose ancestor (found by `lstat`ing the resolved path's ancestors)
    has the traversal identity of another root is **nested**: it is not
@@ -553,18 +554,20 @@ accounting with a defaulted `(0, 0)`. Directories are always re-examined
 (table above), so the contract applies to their bulk metadata only for
 traversal.
 
-**Named pipes.** Only a returned `VFIFO` identifies a pipe in a successful
-bulk record. Direct use for manual review also requires the common
+**Named pipes and Unix sockets.** A successful bulk record must return
+`VFIFO` for a pipe or `VSOCK` for a socket. Direct use for manual review
+also requires the common
 comparison fields, link count and data length. The existing stat fallback
 can supply missing fields for an incomplete record. Conflicting successful
 observations leave the entry ineligible. When a later batch triggers a
 whole-directory rewind, compare the second observation of an emitted name
-with its original row. A failed or missing recheck withholds pipe evidence
+with its original row. A failed or missing recheck withholds type evidence
 without duplicating the row. Revisited names count toward the reader's
 batch limit so that cancellation stays bounded. A directory listing hint
-cannot supply this evidence. Darwin stat and Linux `statx` check `S_IFIFO` in the
-same no-follow observation as the metadata. Linux also checks the returned
-type and comparison bits. See [manual removal](execution.md#named-pipes).
+cannot supply this evidence. Darwin stat and Linux `statx` check `S_IFIFO`
+or `S_IFSOCK` in the same no-follow observation as the metadata. Linux also
+checks the returned type and comparison bits. See [named pipes](execution.md#named-pipes)
+and [Unix sockets](execution.md#unix-sockets).
 
 **Explicit Unix epoch.** A flag in the 88-byte record belongs to one
 observation of a regular file or directory. The returned mask must cover
@@ -1189,15 +1192,16 @@ pointer nodes):
   `child_count` (children are **contiguous** and name-sorted), `name_off`,
   `nlink`, `stats` slot, `name_len`, interned device index, `mode`, packed
   kind/state, flags. A `const` assertion pins the size.
-* Bit 3 of the packed kind records an observed FIFO. A separate flag
-  withholds eligibility for incomplete or conflicting pipe evidence.
+* Two private values in the kind nibble distinguish a verified FIFO and
+  a verified socket. A separate flag withholds both conclusions for
+  incomplete or conflicting observations.
   The scanner carries this distinction beside root and listing metadata.
-  Existing providers default to no pipe evidence. Public `Kind::Other`,
+  Existing providers default to no special type evidence. Public `Kind::Other`,
   permission bits, JSON v1, allocation keys and byte totals stay the same.
   Check requested names against listings before applying exclusions or
-  coalescing roots. A complete parent listing that omits a requested pipe
+  coalescing roots. A complete parent listing that omits a requested pipe or socket
   contradicts its earlier lookup. Keep conflicting identities from covered
-  roots and reader fallbacks until the allocation pass. If a returned FIFO
+  roots and reader fallbacks until the allocation pass. If a returned pipe or socket
   identity precedes a failed stat, incomplete record or failed parent check,
   it still constrains surviving links. A missing birth time matches any birth
   for that device and inode for this check alone. An error without returned

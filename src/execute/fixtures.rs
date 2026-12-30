@@ -816,7 +816,7 @@ fn permission_and_unsupported_object() {
                     panic!("socket approved: {result:?}")
                 };
 
-                assert_eq!(blocked.groups[0].findings[0].error, Error::Unsupported);
+                assert_eq!(blocked.groups[0].findings[0].error, Error::Socket);
                 assert!(blocked.remaining.is_empty());
                 assert!(socket.try_exists().unwrap());
             }
@@ -1246,6 +1246,8 @@ const UI_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
 mod continuation;
 #[path = "../../tests/support/pipes.rs"]
 mod pipes;
+#[path = "../../tests/support/sockets.rs"]
+mod socket_review;
 #[path = "../../tests/support/darwin_temp.rs"]
 mod temporary;
 
@@ -1370,6 +1372,35 @@ fn interactive_changed_ancestor() {
 }
 
 #[test]
+fn interactive_socket_review() {
+    // One socket for each disposable tree, plus a replacement after review.
+    let setup = |writable: &Path| {
+        for reader in [Reader::Bulk, Reader::Fstatat] {
+            for index in 0..6 {
+                let path = writable.join(format!("{reader:?}-{index}.socket"));
+                drop(std::os::unix::net::UnixListener::bind(path).unwrap());
+            }
+        }
+    };
+
+    supervise_with(
+        "execute::fixtures::interactive_socket_review",
+        setup,
+        |base| {
+            for reader in [Reader::Bulk, Reader::Fstatat] {
+                let mut names = (0..6).map(|i| format!("{reader:?}-{i}.socket"));
+                socket_review::interactive(
+                    base,
+                    |home| explorer(home, reader),
+                    |path| fs::rename(names.next().unwrap(), path).unwrap(),
+                );
+                assert!(names.next().is_none());
+            }
+        },
+    );
+}
+
+#[test]
 fn interactive_review_remaining() {
     supervise_with(
         "execute::fixtures::interactive_review_remaining",
@@ -1425,8 +1456,8 @@ fn named_pipe_without_parent_listing(base: &Path, reader: Reader) {
     let root = &scan.roots()[0];
     assert_eq!(root.status, RootStatus::Scanned);
     assert_eq!(
-        scan.node(root.node.unwrap()).pipe(),
-        PipeEvidence::Unverified
+        scan.node(root.node.unwrap()).special(),
+        SpecialEvidence::Unverified
     );
     let report = report::build_scan(
         &scan,
@@ -1492,7 +1523,7 @@ fn named_pipe_aliases(base: &Path, reader: Reader) {
             )
             .unwrap();
         assert_eq!(checks.get(), 2);
-        assert_eq!(interrupted.pipe, PipeEvidence::Unverified);
+        assert_eq!(interrupted.special, SpecialEvidence::Unverified);
 
         // Change the parent after its first stamp. An inaccessible root
         // still carries the first FIFO identity back to the coordinator.
@@ -1514,7 +1545,7 @@ fn named_pipe_aliases(base: &Path, reader: Reader) {
             )
             .unwrap_err();
         assert_eq!(err, FsError::identity_changed());
-        assert_eq!(failed.pipe, PipeEvidence::Unverified);
+        assert_eq!(failed.special, SpecialEvidence::Unverified);
         assert_eq!(failed.displaced, [(original.id(), original.btime)]);
 
         let both = scan(&[&left, &alias, &sibling], reader, 2);
@@ -1529,7 +1560,7 @@ fn named_pipe_aliases(base: &Path, reader: Reader) {
         assert_eq!(root.status, RootStatus::Covered);
         let n = covered.node(root.node.unwrap());
         assert_eq!(n.path(), left);
-        assert_eq!(n.pipe(), PipeEvidence::Fifo);
+        assert_eq!(n.special(), SpecialEvidence::Fifo);
         assert_eq!(n.link_group().unwrap().paths, 2);
         assert_eq!(covered.totals().others, 2);
 

@@ -125,7 +125,7 @@ fn serve(job: Job) {
         });
     };
     let reply = match work {
-        Work::Prepare(scan, selection, analysis, width, protection, after_sweep) => {
+        Work::Prepare(scan, selection, analysis, width, protection, show_contents) => {
             #[cfg(test)]
             if let Some((entered, release)) = prepare_gate {
                 let _ = entered.try_send(());
@@ -159,7 +159,7 @@ fn serve(job: Job) {
                     }
                 };
                 send("Preparing confirmation", None, &String::new);
-                let display = preview(&req, analysis.as_deref(), after_sweep, &cancel)?;
+                let display = preview(&req, analysis.as_deref(), show_contents, &cancel)?;
                 // Wrapping all selected paths can also be expensive.
                 let lines = super::super::views::preview_lines(&display, width);
                 engine::check(&cancel)?;
@@ -432,10 +432,10 @@ impl Runtime {
                     selection,
                     analysis,
                     width,
-                    after_sweep,
+                    show_contents,
                 } = *review;
                 m.start(
-                    Work::Prepare(scan, selection, analysis, width, protection, after_sweep),
+                    Work::Prepare(scan, selection, analysis, width, protection, show_contents),
                     CancelToken::new(),
                 )?;
             }

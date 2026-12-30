@@ -188,7 +188,7 @@ fn surviving_pipe_link_keeps_its_type_during_refresh() {
     let mut gate = refresh::blocked(&mut t, &fs);
     let d = t.app().data.as_ref().unwrap();
     let n = d.result.node(peer);
-    assert_eq!(n.pipe(), PipeEvidence::Fifo);
+    assert_eq!(n.special(), SpecialEvidence::Fifo);
     assert_eq!(n.link_group().unwrap().paths, 2);
     assert_eq!(d.projection.totals(&d.result).others, 2);
     assert!(d.projection.hidden(removed) && !d.projection.hidden(peer));
@@ -200,7 +200,7 @@ fn surviving_pipe_link_keeps_its_type_during_refresh() {
     finished(&mut t);
     let result = t.app().result().unwrap();
     let survivor = result.node(node(&t, "/r/peer"));
-    assert_eq!(survivor.pipe(), PipeEvidence::Fifo);
+    assert_eq!(survivor.special(), SpecialEvidence::Fifo);
     assert!(survivor.link_group().is_none());
     assert_eq!(result.totals().others, 2);
     assert_eq!(fs.stats.pipe_opens.load(Ordering::SeqCst), 0);

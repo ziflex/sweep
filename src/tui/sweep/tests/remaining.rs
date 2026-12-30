@@ -4,6 +4,7 @@ use std::sync::Mutex;
 mod pipes;
 mod protection;
 mod recovery;
+mod sockets;
 mod temporary;
 
 #[derive(Default)]
@@ -98,22 +99,25 @@ fn install(
 ) -> Arc<Log> {
     let log = Arc::new(Log::default());
     let shared = log.clone();
-    t.rt.fixture_sweep(engine::Native::fixture(
-        engine::Protection::Darwin,
-        move || {
-            constructing(shared.factories.fetch_add(1, Ordering::SeqCst));
-            Ok(Box::new(Script {
-                log: shared.clone(),
-                fake: Fake {
-                    fs: fs.clone(),
-                    calls: Arc::default(),
-                    behavior,
-                    gate: None,
-                },
-                home,
-            }))
-        },
-    ));
+
+    let protection = match t.app().platform {
+        crate::platform::Platform::Darwin => engine::Protection::Darwin,
+        crate::platform::Platform::Linux => engine::Protection::Linux,
+    };
+
+    t.rt.fixture_sweep(engine::Native::fixture(protection, move || {
+        constructing(shared.factories.fetch_add(1, Ordering::SeqCst));
+        Ok(Box::new(Script {
+            log: shared.clone(),
+            fake: Fake {
+                fs: fs.clone(),
+                calls: Arc::default(),
+                behavior,
+                gate: None,
+            },
+            home,
+        }))
+    }));
     log
 }
 

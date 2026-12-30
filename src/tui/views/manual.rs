@@ -75,7 +75,7 @@ pub(in crate::tui) fn preview_lines(p: &Preview, width: u16) -> Vec<String> {
         lines.extend(wrap("Temporary files may still be in use."));
     }
 
-    if p.pipes > 0 {
+    if p.pipes > 0 || !p.warnings.is_empty() {
         let (_, overflow) = confirmation_counts(p, usize::from(width.saturating_sub(1)));
         lines.extend(overflow);
     }
@@ -93,8 +93,8 @@ pub(in crate::tui) fn preview_lines(p: &Preview, width: u16) -> Vec<String> {
     lines
 }
 
-// Keep the pipe count in the fixed header. If the other counts do not
-// fit, give each one a whole scrollable row so digits never wrap.
+// Keep the pipe count or classification notice in the fixed header.
+// Move any counts that do not fit to the scrollable review.
 fn confirmation_counts(p: &Preview, room: usize) -> (String, Vec<String>) {
     let entries = format!(
         "{} {}",
@@ -142,7 +142,8 @@ fn confirmation_counts(p: &Preview, room: usize) -> (String, Vec<String>) {
     } else if p.pipes > 0 {
         overflow.push(labels);
     } else {
-        counts = format!("{labels} · {counts}");
+        overflow.push(counts);
+        counts = labels;
     }
 
     (counts, overflow)

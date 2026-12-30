@@ -161,7 +161,7 @@ impl Sweep {
                 if let Some(&id) = contents.order.get(i) {
                     let path = super::path(&contents.scan, id);
 
-                    return if contents.scan.node(id).pipe() == super::PipeEvidence::Fifo {
+                    return if contents.scan.node(id).special() == super::SpecialEvidence::Fifo {
                         Some(format!("named pipe  {path}"))
                     } else {
                         Some(path)

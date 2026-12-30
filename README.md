@@ -221,10 +221,14 @@ See [Linux operation](docs/execution.md#linux-operation).
 1. Mark entries with `Space` outside Cargo Review. Press `4` to check
    the selection and `-` to remove unwanted marks. A symlink mark covers
    only the link itself.
-2. Press `W` to review the paths, operation count and warnings. If a
-   folder has no write bits, `s` (Review remaining) can keep that subtree
-   and its parents while you review the siblings. Other blockers exclude
-   the entire affected mark. Check the remaining paths again.
+2. Press `W` to review the paths, operation count and warnings. Local
+   programs may use [Unix sockets](docs/execution.md#unix-sockets) to
+   communicate. Sweep keeps each socket and its enclosing folders.
+   When offered, `s` (Review remaining) proposes **all eligible siblings**,
+   including hidden items. It also keeps read-only subtrees and their
+   parents. Other blockers exclude the entire affected mark. Check the
+   new roots, deletion order, sizes and warnings. Cancel to choose fewer
+   items by hand.
 3. **Cancel** starts focused. Press `Esc` to cancel. To delete permanently,
    use → or `Tab` to focus **Delete**, wait for that focus to appear, then
    press `Enter`.
