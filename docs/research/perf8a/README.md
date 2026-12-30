@@ -110,6 +110,9 @@ separate empty from occupied pages. Use `vmmap` for that distinction.
 
 ## Recommended next step
 
+[PERF.8b](../perf8b/README.md) measures the latency of the allocator
+control and a bounded reuse prototype on macOS and Linux.
+
 Keep the shipping allocator and snapshot ownership unchanged. Benchmark
 the cost of reducing large allocation churn before selecting a fix. Start
 by tracing the sizes and lifetimes of the [node and name buffers](../../../src/storage/result.rs)
