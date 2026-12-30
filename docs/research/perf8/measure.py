@@ -44,7 +44,7 @@ def fixture(root, files, width, depth, padding):
     return 1 + files // width * (1 + depth)
 
 
-def spawn(binary, args, home, meter, fixed):
+def spawn(binary, args, home, meter, fixed, cache_off=False):
     pid, fd = pty.fork()
     if not pid:
         try:
@@ -59,6 +59,8 @@ def spawn(binary, args, home, meter, fixed):
             )
             if fixed:
                 env["MALLOC_MMAP_THRESHOLD_"] = "131072"
+            if cache_off:
+                env["MallocLargeCache"] = "0"
             os.execve(binary, ["sweep", *args], env)
         finally:
             os._exit(127)
@@ -107,11 +109,23 @@ def finish(pid, fd):
         os.close(fd)
 
 
-def explorer(binary, home, root, cycles, diagnostic, files, fixed, direct, settle):
+def explorer(
+    binary,
+    home,
+    root,
+    cycles,
+    diagnostic,
+    files,
+    fixed,
+    direct,
+    settle,
+    observe=None,
+    cache_off=False,
+):
     meter = home / "meter"
     screen = pyte.Screen(140, 24)
     stream = pyte.ByteStream(screen)
-    pid, fd = spawn(binary, ["explore", "--workers", "2", str(root)], home, meter, fixed)
+    pid, fd = spawn(binary, ["explore", "--workers", "2", str(root)], home, meter, fixed, cache_off)
     stages = {}
     startup = {}
 
@@ -160,6 +174,8 @@ def explorer(binary, home, root, cycles, diagnostic, files, fixed, direct, settl
                         samples.seek(offset)
                         live = [v for v, in struct.iter_unpack("<Q", samples.read())]
                         stages[name].update(live=live[-1], live_peak=max(live))
+                if observe is not None:
+                    observe(pid, name, stages[name])
                 return
         raise TimeoutError(name)
 

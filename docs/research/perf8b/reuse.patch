@@ -1,0 +1,350 @@
+diff --git a/src/cli/mod.rs b/src/cli/mod.rs
+index 54203a8..22f10db 100644
+--- a/src/cli/mod.rs
++++ b/src/cli/mod.rs
+@@ -958,6 +958,7 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, selection: Sele
+     }
+     let provider = (d.provider)(l.metadata_backend).map_err(Fail::from)?;
+     let engine = Engine::new(provider, workers);
++    let measured = engine.spare.clone();
+
+     let cfg = crate::tui::Config {
+         request: crate::tui::ScanRequest {
+@@ -996,6 +997,13 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, selection: Sele
+         d.tui.clone(),
+         &d.cancel,
+     );
++
++    if (d.getenv)("METER").is_some()
++        && let Ok(spare) = measured.try_lock()
++    {
++        let _ = writeln!(d.stderr, "PERF8B_TRACE {:?}", spare.trace);
++    }
++
+     // The terminal is restored: background failures recorded during the
+     // session can be reported now.
+     if let Some(summary) = &outcome.sweep_summary {
+diff --git a/src/scanner/coordinator.rs b/src/scanner/coordinator.rs
+index 3af7663..bf9cf15 100644
+--- a/src/scanner/coordinator.rs
++++ b/src/scanner/coordinator.rs
+@@ -197,6 +197,7 @@ impl<'a> Coordinator<'a> {
+         workers: usize,
+         jobs: &'a Sender<Job>,
+         poll_listings: bool,
++        spare: &crate::storage::Slot,
+     ) -> Self {
+         let (tx, rx) = unbounded();
+         let shared = Arc::new(ScanShared {
+@@ -237,7 +238,7 @@ impl<'a> Coordinator<'a> {
+             jobs,
+             shared,
+             rx,
+-            b: ScanBuilder::new(),
++            b: ScanBuilder::reusing(spare),
+             roots_pending: roots.len(),
+             roots,
+             nested_dirs: HashMap::new(),
+diff --git a/src/scanner/pool.rs b/src/scanner/pool.rs
+index 55923a4..870aa81 100644
+--- a/src/scanner/pool.rs
++++ b/src/scanner/pool.rs
+@@ -110,6 +110,7 @@ pub(crate) enum Msg {
+ /// sequentially or concurrently.
+ #[derive(Debug)]
+ pub struct Engine<P: Provider> {
++    pub(crate) spare: crate::storage::Slot,
+     provider: Arc<P>,
+     jobs: Sender<Job>,
+     workers: usize,
+@@ -139,6 +140,7 @@ impl<P: Provider> Engine<P> {
+             }
+         }
+         Engine {
++            spare: Default::default(),
+             provider,
+             jobs: tx,
+             workers,
+@@ -187,6 +189,7 @@ impl<P: Provider> Engine<P> {
+             self.workers,
+             &self.jobs,
+             P::POLL_LISTINGS,
++            &self.spare,
+         )
+         .run(progress)
+     }
+diff --git a/src/storage/builder.rs b/src/storage/builder.rs
+index 2eb701c..810f4c3 100644
+--- a/src/storage/builder.rs
++++ b/src/storage/builder.rs
+@@ -108,6 +108,8 @@ pub struct ChildSpec<'a> {
+ /// [`ScanBuilder::finish`].
+ #[derive(Debug, Default)]
+ pub struct ScanBuilder {
++    pub(crate) slot: super::ReturnTo,
++    pub(crate) start: [usize; 2],
+     pub(crate) nodes: Vec<NodeRecord>,
+     pub(crate) names: Vec<u8>,
+     pub(crate) devs: Vec<u64>,
+@@ -133,6 +135,21 @@ impl ScanBuilder {
+         ScanBuilder::default()
+     }
+
++    pub(crate) fn reusing(slot: &super::Slot) -> Self {
++        let (nodes, names) = slot
++            .try_lock()
++            .ok()
++            .and_then(|mut spare| spare.pair.take())
++            .unwrap_or_default();
++        Self {
++            slot: std::sync::Arc::downgrade(slot),
++            start: [nodes.capacity(), names.capacity()],
++            nodes,
++            names,
++            ..Self::default()
++        }
++    }
++
+     /// Number of entries so far.
+     pub fn len(&self) -> usize {
+         self.nodes.len()
+diff --git a/src/storage/mod.rs b/src/storage/mod.rs
+index 8bfa574..8ad57a7 100644
+--- a/src/storage/mod.rs
++++ b/src/storage/mod.rs
+@@ -15,6 +15,25 @@
+ //! this module touches the filesystem.
+
+ mod builder;
++
++// PERF.8b disposable experiment. Never store a result or its identity here.
++pub(crate) type Slot = std::sync::Arc<std::sync::Mutex<Spare>>;
++pub(crate) type ReturnTo = std::sync::Weak<std::sync::Mutex<Spare>>;
++const LIMIT: usize = 48 * 1024 * 1024;
++
++#[derive(Debug, Default)]
++pub(crate) struct Spare {
++    pair: Option<(Vec<builder::NodeRecord>, Vec<u8>)>,
++    // Bounded observation only. The CLI emits the capacities after teardown.
++    pub(crate) trace: Vec<[usize; 6]>,
++}
++
++fn bytes(nodes: usize, names: usize) -> usize {
++    nodes
++        .saturating_mul(std::mem::size_of::<builder::NodeRecord>())
++        .saturating_add(names)
++}
++
+ pub mod locate;
+ mod result;
+
+diff --git a/src/storage/result.rs b/src/storage/result.rs
+index 3b84afa..350926d 100644
+--- a/src/storage/result.rs
++++ b/src/storage/result.rs
+@@ -109,6 +109,7 @@ impl std::fmt::Debug for ScanIdentity {
+ /// number of times without touching the filesystem.
+ #[derive(Debug)]
+ pub struct ScanResult {
++    slot: super::ReturnTo,
+     /// Established once, here; see [`ScanIdentity`].
+     identity: ScanIdentity,
+     nodes: Vec<NodeRecord>,
+@@ -225,6 +226,30 @@ const _: () = {
+     assert_send_sync::<ScanIdentity>();
+ };
+
++impl Drop for ScanResult {
++    fn drop(&mut self) {
++        // The last owner has gone. Never wait on a busy slot during teardown.
++        if self.info.interrupted
++            || self.nodes.is_empty()
++            || super::bytes(self.nodes.capacity(), self.names.capacity()) > super::LIMIT
++        {
++            return;
++        }
++
++        if let Some(slot) = self.slot.upgrade()
++            && let Ok(mut spare) = slot.try_lock()
++            && spare.pair.is_none()
++        {
++            self.nodes.clear();
++            self.names.clear();
++            spare.pair = Some((
++                std::mem::take(&mut self.nodes),
++                std::mem::take(&mut self.names),
++            ));
++        }
++    }
++}
++
+ impl ScanResult {
+     pub(crate) fn from_builder(
+         b: ScanBuilder,
+@@ -233,6 +258,8 @@ impl ScanResult {
+     ) -> ScanResult {
+         let t0 = std::time::Instant::now();
+         let ScanBuilder {
++            slot: return_to,
++            start,
+             mut nodes,
+             mut names,
+             mut devs,
+@@ -455,12 +482,29 @@ impl ScanResult {
+             totals.add(&s);
+         }
+
++        let before = [nodes.capacity(), names.capacity()];
+         nodes.shrink_to_fit();
+         names.shrink_to_fit();
++
++        if let Some(owner) = return_to.upgrade()
++            && let Ok(mut spare) = owner.try_lock()
++            && spare.trace.len() < 32
++        {
++            spare.trace.push([
++                start[0],
++                start[1],
++                before[0],
++                before[1],
++                nodes.capacity(),
++                names.capacity(),
++            ]);
++        }
++
+         devs.shrink_to_fit();
+         let (issue_nodes, issues): (Vec<NodeId>, Vec<Issue>) = issues.into_iter().unzip();
+         info.finalize = t0.elapsed();
+         ScanResult {
++            slot: return_to,
+             identity: ScanIdentity::new(),
+             nodes,
+             names,
+diff --git a/src/storage/tests.rs b/src/storage/tests.rs
+index 66f82be..9573aa7 100644
+--- a/src/storage/tests.rs
++++ b/src/storage/tests.rs
+@@ -346,3 +346,123 @@ fn filesystem_boundaries_need_examined_entries_and_cost_nothing_when_absent() {
+         2 * 4
+     );
+ }
++
++#[test]
++fn perf8b_returns_only_after_the_final_reader() {
++    let slot = Slot::default();
++
++    let make = |name: &[u8]| {
++        let mut b = ScanBuilder::reusing(&slot);
++        let root = b
++            .add_tree(name, &meta(Kind::Dir, 1, 0), State::Scanned)
++            .unwrap();
++        b.add_children(
++            root,
++            [child(b"one", &meta(Kind::File, 10, 512), State::Scanned)],
++        )
++        .unwrap();
++        std::sync::Arc::new(b.finish(vec![], ScanInfo::default()))
++    };
++
++    let old = make(b"/a");
++    let reader = old.clone();
++    let weak = std::sync::Arc::downgrade(&old);
++    let current = make(b"/b");
++    drop(old);
++    assert!(slot.lock().unwrap().pair.is_none());
++    let another = make(b"/c");
++    assert_eq!(
++        reader.node(NodeId(1)).path(),
++        std::path::PathBuf::from("/a/one")
++    );
++    drop(reader);
++    assert!(weak.upgrade().is_none());
++    let b = ScanBuilder::reusing(&slot);
++    assert!(b.nodes.is_empty() && b.names.is_empty());
++    assert_eq!(b.start, [2, 5]);
++    assert_eq!(
++        current.node(NodeId(1)).path(),
++        std::path::PathBuf::from("/b/one")
++    );
++    assert_ne!(current.identity(), another.identity());
++    drop(current);
++    let first = slot.lock().unwrap().pair.as_ref().unwrap().0.as_ptr();
++    drop(another);
++    let spare = slot.lock().unwrap();
++    let (nodes, names) = spare.pair.as_ref().unwrap();
++    assert_eq!(nodes.as_ptr(), first);
++    assert!(nodes.is_empty() && names.is_empty());
++    assert_eq!(spare.trace.len(), 3);
++}
++
++#[test]
++fn perf8b_limits_and_fallbacks() {
++    assert_eq!(bytes(0, LIMIT), LIMIT);
++    assert!(bytes(LIMIT / 88 + 1, 0) > LIMIT);
++    assert!(bytes(usize::MAX, 1) > LIMIT);
++    let slot = Slot::default();
++    let mut b = ScanBuilder::reusing(&slot);
++    b.add_tree(b"/r", &meta(Kind::Dir, 1, 0), State::Scanned)
++        .unwrap();
++    drop(b.finish(
++        vec![],
++        ScanInfo {
++            interrupted: true,
++            ..ScanInfo::default()
++        },
++    ));
++    assert!(slot.lock().unwrap().pair.is_none());
++    let held = slot.lock().unwrap();
++    let mut cold = ScanBuilder::reusing(&slot);
++    assert_eq!(cold.start, [0, 0]);
++    cold.add_tree(b"/s", &meta(Kind::Dir, 2, 0), State::Scanned)
++        .unwrap();
++    drop(cold.finish(vec![], ScanInfo::default()));
++    assert!(held.pair.is_none());
++    drop(held);
++    let orphan = ScanBuilder::reusing(&slot);
++    drop(slot);
++    assert!(orphan.slot.upgrade().is_none());
++}
++
++#[test]
++fn perf8b_repeated_reuse_rebuilds_order_totals_and_ids() {
++    let slot = Slot::default();
++    let mut prior = None;
++    for n in 1..=8 {
++        let mut b = ScanBuilder::reusing(&slot);
++
++        if n > 2 {
++            assert_eq!(b.start, [3, 4]);
++        }
++
++        let root = b
++            .add_tree(b"/d", &meta(Kind::Dir, 1, 0), State::Scanned)
++            .unwrap();
++
++        let names = if n % 2 == 1 {
++            [b"a", b"b"]
++        } else {
++            [b"c", b"d"]
++        };
++
++        let m = meta(Kind::File, 10 + n, n * 512);
++        let m2 = meta(Kind::File, 20 + n, 512);
++        b.add_children(
++            root,
++            [
++                child(names[0], &m, State::Scanned),
++                child(names[1], &m2, State::Scanned),
++            ],
++        )
++        .unwrap();
++        let next = b.finish(vec![], ScanInfo::default());
++        assert_eq!(next.node(NodeId(1)).name_bytes(), names[0]);
++        assert_eq!(next.node(NodeId(2)).name_bytes(), names[1]);
++        assert_eq!(next.totals().allocated, (n + 1) * 512);
++        assert_eq!(next.totals().unique, (n + 1) * 512);
++        if let Some(old) = prior.replace(next) {
++            assert_ne!(old.identity(), prior.as_ref().unwrap().identity());
++        }
++    }
++}
