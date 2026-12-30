@@ -4,6 +4,7 @@ use std::sync::Mutex;
 mod pipes;
 mod protection;
 mod recovery;
+mod temporary;
 
 #[derive(Default)]
 struct Log {
@@ -84,6 +85,17 @@ fn setup_with(
 ) -> (Harness, Arc<Log>) {
     let mut t = Harness::new(Engine::new(fs.clone(), 2), config(), env(), 80, 24);
     assert!(t.settle());
+    let log = install(&mut t, fs, behavior, home, constructing);
+    (t, log)
+}
+
+fn install(
+    t: &mut Harness,
+    fs: Arc<MemFs>,
+    behavior: Behavior,
+    home: Option<&'static str>,
+    constructing: impl Fn(usize) + Send + Sync + 'static,
+) -> Arc<Log> {
     let log = Arc::new(Log::default());
     let shared = log.clone();
     t.rt.fixture_sweep(engine::Native::fixture(
@@ -102,8 +114,9 @@ fn setup_with(
             }))
         },
     ));
-    (t, log)
+    log
 }
+
 fn node(t: &Harness, p: &str) -> NodeId {
     locate::find(t.app().result().unwrap(), p.as_bytes()).unwrap()
 }

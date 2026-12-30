@@ -4,8 +4,8 @@ use super::pool::{Job, JobKind, Msg, ScanShared};
 use super::{CancelToken, Phase, Progress, ScanError, ScanOptions, Stall};
 use crate::platform::{ErrClass, FileId, FsError, Kind, Meta, PipeEvidence, Resolved, SysOp};
 use crate::storage::{
-    ChildSpec, Issue, IssueOp, NodeId, RootRecord, RootStatus, ScanBuilder, ScanInfo, ScanResult,
-    State,
+    AllocId, ChildSpec, Issue, IssueOp, NodeId, RootRecord, RootStatus, ScanBuilder, ScanInfo,
+    ScanResult, State,
 };
 use crossbeam_channel::{Receiver, Sender, TrySendError, after, never, select, tick, unbounded};
 use std::collections::hash_map::Entry;
@@ -100,6 +100,16 @@ struct RootState {
     dup_of: Option<usize>,
     status: Option<RootStatus>,
     node: Option<NodeId>,
+}
+
+impl RootState {
+    fn parent_ids(&self) -> impl ExactSizeIterator<Item = AllocId> {
+        self.ancestors.iter().map(|a| AllocId {
+            dev: a.id.dev,
+            ino: a.id.ino,
+            btime: a.btime,
+        })
+    }
 }
 
 /// Namespace-entry identity of a requested root: what makes two requests
@@ -593,17 +603,9 @@ impl<'a> Coordinator<'a> {
                 self.b.record_root_parent_mode(id, mode);
             }
 
-            self.b.root_parents.insert(
-                id,
-                parents
-                    .iter()
-                    .map(|a| crate::storage::AllocId {
-                        dev: a.id.dev,
-                        ino: a.id.ino,
-                        btime: a.btime,
-                    })
-                    .collect(),
-            );
+            self.b
+                .root_parents
+                .insert(id, self.roots[idx].parent_ids().collect());
 
             // Evidence for manual removal only: which of those zero
             // creation times the provider reported as the epoch.
@@ -1048,6 +1050,8 @@ impl<'a> Coordinator<'a> {
             ..
         } = self;
         let mut records: Vec<RootRecord> = Vec::with_capacity(roots.len());
+        let mut conflicts = Vec::new();
+
         for r in &roots {
             let lexical = absolute_lexical(&r.requested);
             let rec = if let Some(err) = r.error {
@@ -1081,6 +1085,14 @@ impl<'a> Coordinator<'a> {
                         _ => (RootStatus::NotScanned, None),
                     },
                 };
+
+                if matches!(status, RootStatus::Covered | RootStatus::Duplicate)
+                    && let Some(id) = node
+                    && let Some(conflict) = b.attached_conflict(id, res, r.parent_ids())
+                {
+                    conflicts.push((records.len(), conflict));
+                }
+
                 // A duplicate of a root that was itself never reached.
                 let status = if node.is_none() {
                     RootStatus::NotScanned
@@ -1115,6 +1127,7 @@ impl<'a> Coordinator<'a> {
             finalize: Duration::ZERO,
         };
         let mut result = b.finish(records, info);
+        result.root_conflicts = conflicts;
         result.home_exclusions = opts.exclude.replay.clone();
         result
     }

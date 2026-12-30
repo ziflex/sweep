@@ -396,49 +396,7 @@ fn smoke() {
     denial_pty::run(&denial.wd.join("root"), |test| denial.run("one", test));
 }
 
-/// Count directories separately so the expected operation count does not
-/// come from Sweep. None of these layouts invokes a package manager.
-fn workload(tree: &Path, shape: &str, files: usize) -> usize {
-    let layouts = [
-        "rust/target/debug/deps",
-        "rust/target/debug/incremental/hash",
-        "go/build/ab",
-        "go/pkg/mod/example.org/mod@v1",
-        "node/node_modules/pkg/lib",
-        "node/dist",
-        "Library/Caches/app/blobs",
-        "Documents/photos",
-        "Documents/.notes",
-    ];
-    let names = [
-        "dep.rlib",
-        "part.o",
-        "hash-a",
-        "main.go",
-        "index.js",
-        "bundle.map",
-        "cache",
-        "img.jpg",
-        "note.txt",
-    ];
-    let mut dirs = std::collections::BTreeSet::new();
-    for i in 0..files {
-        let idx = i % layouts.len();
-        let dir = match shape {
-            "wide" => tree.to_owned(),
-            "deep" => tree.join("d/".repeat(100)),
-            _ => tree.join(layouts[idx]).join(format!("{:04}", i / 900)),
-        };
-        if !dirs.contains(&dir) {
-            fs::create_dir_all(&dir).unwrap();
-            for p in dir.ancestors().take_while(|p| p.starts_with(tree)) {
-                dirs.insert(p.to_owned());
-            }
-        }
-        fs::write(dir.join(format!("{i:06}-{}", names[idx])), b"x").unwrap();
-    }
-    files + dirs.len()
-}
+include!("workload.rs");
 
 fn trial(s: &mut Session, tree: &Path, shape: &str, count: usize, trial: usize) {
     let pid = s.child.id();

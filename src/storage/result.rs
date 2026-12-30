@@ -4,13 +4,13 @@ use super::builder::{
     F_COUNTED, F_EPOCH_BIRTH, F_HAS_META, F_MODE_MISSING, F_MOUNT_POINT, F_PARENT_NO_WRITE_BITS,
     NONE, NodeRecord, ScanBuilder, name_of, path_bytes_of, path_of,
 };
-use super::{Issue, NodeId, RootRecord, RootStatus, State, Stats};
+use super::{Issue, NodeId, RootConflict, RootRecord, RootStatus, State, Stats};
 use crate::platform::{FileId, Kind, PipeEvidence};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::num::NonZeroU64;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -104,6 +104,33 @@ impl std::fmt::Debug for ScanIdentity {
     }
 }
 
+/// Independent directory observation for one scan. The path encodes the
+/// account UUID and UID. Keep it out of diagnostics and public reports.
+#[derive(PartialEq, Eq)]
+pub(crate) struct DarwinTemp {
+    pub account: crate::platform::user_temp::Account,
+    pub var_link: AllocId,
+    pub volume: [i32; 2],
+    /// From the filesystem root through the temporary directory, inclusive.
+    pub chain: Box<[AllocId]>,
+}
+
+impl std::fmt::Debug for DarwinTemp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DarwinTemp")
+    }
+}
+
+/// A relative request may have been redirected outside the scan. Keep
+/// its original base private, including when no directory was verified.
+struct ScanDirectory(Box<Path>);
+
+impl std::fmt::Debug for ScanDirectory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ScanDirectory")
+    }
+}
+
 /// The outcome of one scan. Immutable: every method takes `&self`, so a
 /// result can be shared between threads (`Send + Sync`) and explored any
 /// number of times without touching the filesystem.
@@ -125,6 +152,9 @@ pub struct ScanResult {
     /// Distinct top-level trees, sorted by path bytewise.
     trees: Vec<NodeId>,
     roots: Vec<RootRecord>,
+    relative_base: Option<ScanDirectory>,
+    /// Sparse disagreements by requested root index.
+    pub(crate) root_conflicts: Vec<(usize, RootConflict)>,
     /// Aligned with directory stats, absent on providers without mount IDs.
     directory_mounts: Vec<Option<NonZeroU64>>,
     root_parent_mounts: HashMap<NodeId, u64>,
@@ -143,6 +173,8 @@ pub struct ScanResult {
     totals: Stats,
     info: ScanInfo,
     pub(crate) home_exclusions: Option<Arc<crate::home::HomeExclusions>>,
+    /// Only the native Darwin explorer can supply this before publication.
+    pub(crate) darwin_temp: Option<Arc<DarwinTemp>>,
 }
 
 /// Allocation identity: `(device, inode, birth time)`, the only key for
@@ -508,11 +540,14 @@ impl ScanResult {
             root_parents,
             root_parent_epochs,
             roots,
+            relative_base: None,
+            root_conflicts: Vec::new(),
             links,
             weak_peers,
             totals,
             info,
             home_exclusions: None,
+            darwin_temp: None,
         }
     }
 
@@ -526,7 +561,33 @@ impl ScanResult {
     pub(crate) fn with_qualification_roots(mut self, roots: Vec<RootRecord>) -> Self {
         self.roots = roots;
         self.identity = ScanIdentity::new();
+        self.darwin_temp = None;
+        self.relative_base = None;
+        self.root_conflicts.clear();
         self
+    }
+
+    /// Restore the caller's spelling before publication. The driver used
+    /// this same base for every relative root it passed to the scanner.
+    pub(crate) fn with_request_spellings(mut self, base: PathBuf, requested: Vec<PathBuf>) -> Self {
+        debug_assert_eq!(self.roots.len(), requested.len());
+
+        for (root, original) in self.roots.iter_mut().zip(requested) {
+            root.requested = original;
+        }
+
+        self.relative_base = Some(ScanDirectory(base.into()));
+        self
+    }
+
+    pub(crate) fn request_spelling<'a>(&self, root: &'a RootRecord) -> std::borrow::Cow<'a, Path> {
+        if root.requested.is_relative()
+            && let Some(base) = &self.relative_base
+        {
+            return base.0.join(&root.requested).into();
+        }
+
+        root.requested.as_path().into()
     }
 
     /// Number of entries (all trees).
@@ -715,6 +776,16 @@ impl ScanResult {
             dir_stats: self.stats.capacity() * size_of::<Stats>() + self.fs_bounds.capacity() * 4,
             issues: self.issues.capacity() * size_of::<Issue>() + self.issue_nodes.capacity() * 4,
             other: self.devs.capacity() * 8
+                + self.root_conflicts.capacity() * size_of::<(usize, RootConflict)>()
+                + self
+                    .relative_base
+                    .as_ref()
+                    .map_or(0, |base| base.0.as_os_str().len())
+                + self.darwin_temp.as_ref().map_or(0, |temp| {
+                    size_of::<DarwinTemp>()
+                        + temp.account.path().as_os_str().len()
+                        + size_of_val(&*temp.chain)
+                })
                 + self.home_exclusions.as_ref().map_or(0, |inputs| {
                     inputs.home.capacity()
                         + inputs.patterns.capacity() * size_of::<String>()

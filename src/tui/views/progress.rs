@@ -206,6 +206,11 @@ pub(super) fn hints(app: &App) -> Vec<Hint> {
         Phase::Scanning(crate::scanner::Phase::Resolving | crate::scanner::Phase::Traversing) => {
             keys.push(hint("Ctrl+C stop and browse partial result").compact("Ctrl+C stop scan"))
         }
+        Phase::Scanning(crate::scanner::Phase::Complete)
+            if app.platform == crate::platform::Platform::Darwin =>
+        {
+            keys.push(hint("Ctrl+C skip optional checks").compact("Ctrl+C browse"))
+        }
         Phase::Cancelling => keys.push(hint("Ctrl+C quit now")),
         _ => {}
     }

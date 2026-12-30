@@ -1,4 +1,11 @@
 //! The only native mutation boundary. No arbitrary path or recursive primitive.
+mod temporary;
+
+#[cfg(not(test))]
+pub(crate) use temporary::darwin_temp;
+#[cfg(test)]
+pub(crate) use temporary::fixture_temp;
+
 use super::{
     attributes::{self, LookupError},
     live::mount_status,
@@ -10,7 +17,7 @@ use crate::execute::{
 };
 use crate::platform::{Meta, PipeEvidence};
 use crate::scanner::CancelToken;
-use crate::storage::{AllocId, Node, NodeId, ScanResult};
+use crate::storage::{AllocId, DarwinTemp, Node, NodeId, ScanResult};
 use rustix::fd::{AsRawFd, OwnedFd};
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 use rustix::io::Errno;
@@ -18,6 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 fn io(e: Errno) -> Error {
     Error::Io(e.raw_os_error())
@@ -57,6 +65,19 @@ fn entry(fd: &OwnedFd, name: &CStr) -> Result<(Meta, PipeEvidence), Error> {
 #[cfg(not(test))]
 fn account_home() -> Result<PathBuf, Error> {
     crate::platform::account::home(rustix::process::getuid().as_raw()).ok_or(Error::Protected)
+}
+
+fn ordinary_uid() -> Result<u32, Error> {
+    let uid = rustix::process::getuid();
+
+    if uid.is_root()
+        || uid != rustix::process::geteuid()
+        || rustix::process::getgid() != rustix::process::getegid()
+    {
+        return Err(Error::Protected);
+    }
+
+    Ok(uid.as_raw())
 }
 
 fn verify_path(fd: &OwnedFd, expected: &Path) -> Result<(), Error> {
@@ -217,14 +238,20 @@ pub(crate) struct Visits {
     pub leaves: usize,
 }
 
+#[cfg(test)]
+type FixtureReader = Arc<dyn Fn(&CancelToken) -> Option<DarwinTemp> + Send + Sync>;
+
 /// One fresh instance per request. No cached descriptor survives a step.
 pub(crate) struct Native {
     home: PathBuf,
     home_id: AllocId,
+    temp: Option<Arc<DarwinTemp>>,
     parents: HashMap<DirectoryKey, Stamp>,
     decrements: HashMap<AllocId, u32>,
     #[cfg(test)]
     pub(crate) visits: Visits,
+    #[cfg(test)]
+    pub(crate) read_temp: Option<FixtureReader>,
 }
 
 impl Native {
@@ -239,14 +266,12 @@ impl Native {
     }
 
     fn with_home(home: PathBuf) -> Result<Self, Error> {
-        let uid = rustix::process::getuid();
-        if uid.is_root()
-            || uid != rustix::process::geteuid()
-            || rustix::process::getgid() != rustix::process::getegid()
-            || !home.is_absolute()
-        {
+        ordinary_uid()?;
+
+        if !home.is_absolute() {
             return Err(Error::Protected);
         }
+
         let home = std::fs::canonicalize(home).map_err(|_| Error::Protected)?;
         let home_id = object(stat(&directory(&home)?)?);
         if home_id.weak() {
@@ -255,10 +280,13 @@ impl Native {
         Ok(Self {
             home,
             home_id,
+            temp: None,
             parents: HashMap::new(),
             decrements: HashMap::new(),
             #[cfg(test)]
             visits: Visits::default(),
+            #[cfg(test)]
+            read_temp: None,
         })
     }
 
@@ -270,6 +298,28 @@ impl Native {
 
         if current.home_id != self.home_id || current.home != self.home {
             return Err(Error::Protected);
+        }
+
+        Ok(())
+    }
+
+    // A dependent batch stops on loss of this evidence, including while
+    // working on a different root. A cached stamp cannot replace this read.
+    fn verify_temp(&self, cancel: &CancelToken) -> Result<(), Error> {
+        let Some(expected) = self.temp.as_deref() else {
+            return Ok(());
+        };
+
+        check(cancel)?;
+        self.verify_account()?;
+        #[cfg(not(test))]
+        let current = darwin_temp(cancel);
+        #[cfg(test)]
+        let current = self.read_temp.as_ref().and_then(|read| read(cancel));
+        check(cancel)?;
+
+        if ordinary_uid()? != expected.account.uid() || current.as_ref() != Some(expected) {
+            return Err(Error::UnverifiedTemp);
         }
 
         Ok(())
@@ -310,14 +360,12 @@ impl Native {
         let path = n.path();
         let parent = path.parent().ok_or(Error::Protected)?;
         let raw = path.file_name().ok_or(Error::Protected)?.as_bytes();
-        if !path.is_absolute()
-            || !component(raw)
-            || Protection::Darwin.protected(&path)
-            || self.home.starts_with(&path)
-            || n.object_id() == Some(self.home_id)
-        {
+        Protection::Darwin.check_path(&path, self.temp.as_deref())?;
+
+        if !component(raw) || self.home.starts_with(&path) || n.object_id() == Some(self.home_id) {
             return Err(Error::Protected);
         }
+
         let name = CString::new(raw).map_err(|_| Error::Changed)?;
         *source = CheckSource::Enclosing(n.parent());
         let expected = parent_id(scan, n)?;
@@ -427,6 +475,9 @@ impl Native {
             self.verify_chain(scan, n, parent, true, source, cancel)?;
         }
 
+        // The listing and child descriptor have closed. The directory
+        // observation may hold two more descriptors beside this parent.
+        self.verify_temp(cancel)?;
         check(cancel)?;
         *source = CheckSource::Enclosing(n.parent());
         verify_path(&fd, parent)?;
@@ -488,14 +539,21 @@ impl Native {
     ) -> Result<(), Error> {
         let mut tree = n;
         let mut paths = parent.ancestors();
+        let temp = self
+            .temp
+            .as_deref()
+            .filter(|t| parent.starts_with(t.account.path()));
+        let check_strong = check_strong || temp.is_some();
+
         while let Some(id) = tree.parent() {
             *source = CheckSource::Enclosing(Some(id));
             tree = scan.node(id);
             let path = paths.next().ok_or(Error::Incomplete)?;
             let expected = tree.object_id().ok_or(Error::Incomplete)?;
             if expected.weak() {
-                // The immediate epoch parent was checked on the held descriptor.
-                if Some(id) == n.parent() {
+                // Ordinary bindings already hold the immediate epoch parent.
+                // Temp preflight has no held parent, so check that case too.
+                if temp.is_none() && Some(id) == n.parent() {
                     continue;
                 }
                 self.open_parent(scan, path, expected, DirectoryKey::Epoch(id), cancel)?;
@@ -504,6 +562,7 @@ impl Native {
                     Some(path),
                     expected,
                     self.parents.get(&DirectoryKey::Strong(expected)).copied(),
+                    temp,
                     cancel,
                 )?;
             }
@@ -520,6 +579,7 @@ impl Native {
                 paths.next(),
                 expected,
                 self.parents.get(&DirectoryKey::Strong(expected)).copied(),
+                temp,
                 cancel,
             )?;
         }
@@ -553,6 +613,12 @@ impl Native {
         b: Binding,
         attempt: &mut Attempt,
     ) -> Result<(), Error> {
+        if self.temp.is_some() {
+            // Once a call has returned, complete reconciliation even if
+            // cancellation arrived meanwhile. A lost binding is uncertain.
+            self.verify_temp(&CancelToken::new())?;
+        }
+
         verify_path(&b.fd, &b.parent)?;
         let now = stat(&b.fd)?;
 
@@ -653,6 +719,7 @@ fn verify_ancestor(
     path: Option<&Path>,
     expected: AllocId,
     previous: Option<Stamp>,
+    temp: Option<&DarwinTemp>,
     cancel: &CancelToken,
 ) -> Result<(), Error> {
     let path = path.ok_or(Error::Incomplete)?;
@@ -666,6 +733,16 @@ fn verify_ancestor(
 
     if object(m) != expected {
         return Err(Error::Changed);
+    }
+
+    if let Some(t) = temp
+        && path.starts_with(t.account.path())
+    {
+        verify_path(&fd, path)?;
+
+        if volume(&fd)? != t.volume || mount_status(&fd) != Some(false) {
+            return Err(Error::Boundary);
+        }
     }
 
     if let Some(old) = previous
@@ -753,7 +830,46 @@ impl Backend for Native {
         if request.protection() != Protection::Darwin {
             return Err(Error::Internal);
         }
-        request.protect_home(&self.home, self.home_id, cancel)
+
+        request.protect_home(&self.home, self.home_id, cancel)?;
+        self.temp = request.darwin_temp.clone();
+        self.verify_temp(cancel)
+    }
+
+    fn check_root(
+        &mut self,
+        scan: &ScanResult,
+        root: Node<'_>,
+        cancel: &CancelToken,
+    ) -> Result<(), InspectionFailure> {
+        let path = root.path();
+
+        if !Protection::Darwin.check_path(&path, self.temp.as_deref())? {
+            return Ok(());
+        }
+
+        // Includes retained split marks. Check the route below T even for
+        // a direct file root before issuing an earlier, ordinary operation.
+        let parent = path.parent().ok_or(Error::Protected)?;
+        let mut source = CheckSource::Entry;
+        self.verify_chain(scan, root, parent, true, &mut source, cancel)
+            .map_err(|error| InspectionFailure { source, error })?;
+
+        if root.is_dir() {
+            let expected = root.object_id().ok_or(Error::Incomplete)?;
+            let (fd, current) = checked_directory(&path, expected, || check(cancel))?;
+
+            if self
+                .temp
+                .as_ref()
+                .is_none_or(|t| t.volume != current.volume)
+                || mount_status(&fd) != Some(false)
+            {
+                return Err(Error::Boundary.into());
+            }
+        }
+
+        Ok(())
     }
 
     fn inspect_directory(

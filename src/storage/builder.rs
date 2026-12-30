@@ -12,8 +12,8 @@
 //!   for directories, in [`ScanBuilder::finish`].
 
 use super::result::{ScanInfo, ScanResult};
-use super::{Issue, NodeId, RootRecord, State};
-use crate::platform::{FileId, Kind, Meta, PipeEvidence};
+use super::{AllocId, Issue, NodeId, RootConflict, RootRecord, State};
+use crate::platform::{FileId, Kind, Meta, PipeEvidence, Resolved};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -286,6 +286,75 @@ impl ScanBuilder {
     pub(crate) fn record_root_parent_mode(&mut self, root: NodeId, mode: u16) {
         if mode & 0o222 == 0 {
             self.nodes[root.index()].flags |= F_PARENT_NO_WRITE_BITS;
+        }
+    }
+
+    /// Coalescing roots by traversal or namespace identity must not erase
+    /// disagreement about a shared ancestor. A gap anywhere in either
+    /// chain is distinct from a verified change at the root alone.
+    pub(crate) fn attached_conflict(
+        &self,
+        node: NodeId,
+        resolved: &Resolved,
+        parents: impl ExactSizeIterator<Item = AllocId>,
+    ) -> Option<RootConflict> {
+        if parents.len() != resolved.path.ancestors().skip(1).count() {
+            // An incomplete chain cannot be aligned by depth.
+            return Some(RootConflict::Incomplete);
+        }
+
+        let mut parents = parents.peekable();
+        let first = parents.peek().map(|p| crate::platform::FileId {
+            dev: p.dev,
+            ino: p.ino,
+        });
+        let mut conflict = (self.file_id(node) != resolved.meta.id()
+            || self.kind(node) != resolved.meta.kind
+            || self.nodes[node.index()].btime != resolved.meta.btime)
+            .then_some(0);
+
+        if first != resolved.parent {
+            conflict = Some(usize::from(first.is_some()));
+        }
+
+        let mut at = node;
+        let mut height = 0;
+
+        loop {
+            let parent = self.nodes[at.index()].parent;
+
+            if parent == NONE {
+                let Some(chain) = self.root_parents.get(&at) else {
+                    return Some(RootConflict::Incomplete);
+                };
+
+                if chain.len() != parents.len() {
+                    return Some(RootConflict::Incomplete);
+                }
+
+                for (seen, expected) in parents.zip(chain) {
+                    height += 1;
+                    if seen != *expected {
+                        conflict = Some(height);
+                    }
+                }
+
+                return conflict.map(RootConflict::At);
+            }
+
+            let Some(seen) = parents.next() else {
+                return Some(RootConflict::Incomplete);
+            };
+            at = NodeId(parent);
+            let r = &self.nodes[at.index()];
+            height += 1;
+            if r.flags & F_HAS_META == 0
+                || seen.dev != self.devs[r.dev as usize]
+                || seen.ino != r.ino
+                || seen.btime != r.btime
+            {
+                conflict = Some(height);
+            }
         }
     }
 

@@ -71,6 +71,10 @@ pub(in crate::tui) fn preview_lines(p: &Preview, width: u16) -> Vec<String> {
     ));
     lines.extend(wrap("Space released is unknown."));
 
+    if p.includes_temp {
+        lines.extend(wrap("Temporary files may still be in use."));
+    }
+
     if p.pipes > 0 {
         let (_, overflow) = confirmation_counts(p, usize::from(width.saturating_sub(1)));
         lines.extend(overflow);

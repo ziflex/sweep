@@ -822,6 +822,21 @@ records it in the request. The executor refuses a mismatch before it
 constructs a backend. A constructed runtime, public harness or other
 provider has no native binding. Fixture injection is compiled only for
 tests.
+
+The native Darwin session also installs a private read-only [temporary
+directory check](execution.md#verified-macos-temporary-directory).
+For relative roots the driver captures one working directory on the
+blocking pool. It uses the same base for resolution and review and
+keeps the requested spelling for display and rescan. For a relevant scan
+the driver runs the directory check on that pool after joining the
+scanner and before publishing the result. Ctrl+C can abandon that wait
+and open a completed first scan without the observation. A late answer
+cannot change the published scan. Neither the handler for
+`W` nor the reduced review on `s` can call it. A request that depends on
+the observation retains it with the exact selection. The Darwin adapter
+revalidates it independently after confirmation, including before an
+earlier ordinary mark and on a cached parent.
+
 `App` holds display state and a private transition. The runtime keeps
 the non-cloneable request. It checks the scan identity, membership
 revision and exact marked set at handoff. Selection changes and scan
@@ -832,8 +847,8 @@ confines the executor import to `tui::sweep` and one mutation statement
 to each reviewed adapter.
 
 One lazy serial worker takes one job at a time on a capacity-one channel.
-Its controller holds the channels and the cancellation token and nothing
-else. Progress and completions reach the state as Sweep events, and the
+Its controller owns the session binding, channels and cancellation token.
+Progress and completions reach the state as Sweep events, and the
 state keeps the prepared request until a confirmation takes it.
 The worker prepares the request from the snapshot, groups blockers, summarizes labels
 and wraps preview paths off the UI thread. On confirmation it executes
@@ -1134,6 +1149,18 @@ pointer nodes):
   write bits. This uses the existing ancestor lookup. An unset flag
   includes missing modes and cannot establish permission. Descendants
   use the recorded mode of their parent for [manual review](execution.md#read-only-blocker-collection).
+* Before discarding a covered or duplicate root's resolution, compare
+  its identity and recorded ancestors with the materialized node and its
+  tree's parent chain. On disagreement, retain the root index and the
+  number of steps to the highest conflicting ancestor. Record incomplete
+  chains separately because their observations cannot be aligned by depth.
+  This sparse record preserves conflicts on a shared prefix without new
+  I/O, a second chain or a larger entry. Only Darwin temporary directory
+  review consults it. The private directory observation holds the
+  account-derived path, UID, system link identity, filesystem ID and
+  strong prefix identities. The observation, conflict records and
+  optional base for relative roots belong to one scan, count toward
+  `MemoryUsage::other` and stay out of JSON and diagnostics.
 * `Stats` only for directories (and nodes with children); issues in parallel
   arrays sorted by node; messages rendered from `errno` at report time.
 * Filesystem boundaries: a `Vec<u32>` aligned with the `Stats` slots, the
@@ -1297,9 +1324,11 @@ and multiple unsafe operations per block.
 | `platform/account.rs` (Darwin and Linux removal) | `getpwuid_r`, account record field and `CStr::from_ptr` | Check the result pointer and status before borrowing the account home from the live buffer. |
 | `platform/darwin/attributes.rs` | `getattrlistat` | Live directory descriptor and terminated component, initialized attribute list, fixed writable buffer. Parse the returned length and attribute masks and compare the stored name. |
 | `platform/darwin/removal.rs` | `fcntl(F_GETPATH)`, `fsid_t` conversion | Live directory descriptor, fixed output buffer with checked length, two Darwin 32-bit words. |
+| `platform/darwin/removal/temporary.rs` | Darwin `mbr_uid_to_uuid` and `getpwuuid_r` declarations and calls, `pw_uid` field | The UUID buffers each hold 16 bytes. The caller owns the record and 64 KiB scratch buffer. Check status, result address and unchanged lookup key before reading the initialized record, with all storage still live. |
 | `platform/darwin/removal.rs` (fixture only) | `mkfifo`, `getrusage`, `assume_init` | Fresh sandbox name and full writable record, initialized only after success. |
 | `platform/localtime.rs` (2) | `mem::zeroed::<tm>`; `localtime_r` | `tm` is plain data (null `tm_zone` valid); both pointers valid for the call |
-| `tests/support/landlock.rs` (Linux removal fixtures and release smoke only, 6) | `landlock_create_ruleset` (version query and ruleset), `landlock_add_rule`, `OwnedFd::from_raw_fd`, `prctl(PR_SET_NO_NEW_PRIVS)`, `landlock_restrict_self` through `libc::syscall` | Live attribute records of the size passed, with descriptors that stay open for the call. Take ownership only of a new ruleset descriptor. Integer-only `prctl` arguments. The library includes the file only under `cfg(test)`. |
+| `tests/support/landlock.rs` (Linux removal fixtures, release smoke and marked-folder benchmark only, 6) | `landlock_create_ruleset` (version query and ruleset), `landlock_add_rule`, `OwnedFd::from_raw_fd`, `prctl(PR_SET_NO_NEW_PRIVS)`, `landlock_restrict_self` through `libc::syscall` | Live attribute records of the size passed, with descriptors that stay open for the call. Take ownership only of a new ruleset descriptor. Integer-only `prctl` arguments. The library includes the file only under `cfg(test)`. |
+| `tests/support/marked/child.rs` ([PERF.6a](research/perf6a/README.md) only) | `wait4`, `MaybeUninit::assume_init`, Darwin `proc_pidinfo` | One waiter owns the unreaped child. The status and usage outputs are live exclusive storage. Read usage only after the requested PID returns. Descriptor sampling uses an aligned array with an explicit byte bound and rejects partial or saturated records. |
 
 The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
 The Linux module, including live observers and the removal adapter, uses

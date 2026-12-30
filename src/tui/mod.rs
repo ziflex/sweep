@@ -237,13 +237,16 @@ impl Runtime {
                         a.cancel();
                     }
                     let (cancel, abort) = (CancelToken::new(), CancelToken::new());
-                    let started = self.driver.start(Start {
-                        generation,
-                        request,
-                        confirmed_defaults,
-                        cancel: cancel.clone(),
-                        abort: abort.clone(),
-                    });
+                    let started = self.driver.start_with(
+                        Start {
+                            generation,
+                            request,
+                            confirmed_defaults,
+                            cancel: cancel.clone(),
+                            abort: abort.clone(),
+                        },
+                        self.manual.read_temp.clone(),
+                    );
                     self.current = Some((cancel, abort));
                     if !started {
                         self.app.update(

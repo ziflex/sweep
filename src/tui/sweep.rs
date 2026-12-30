@@ -117,6 +117,7 @@ pub(super) struct Preview {
     pub total: usize,
     pub pipes: usize,
     pub stats: Stats,
+    pub includes_temp: bool,
     pub warnings: Vec<String>,
     /// False when classification was unavailable. The warnings then hold
     /// that notice, not labels.
@@ -226,6 +227,7 @@ fn preview(
         pipes,
         stats,
         warnings,
+        includes_temp: req.darwin_temp.is_some(),
         classified: index.is_some(),
         contents: ((after_sweep || pipes > 0) && req.order().len() > req.roots().len()).then(
             || Contents {
@@ -253,6 +255,7 @@ fn reason(err: engine::Error, protection: engine::Protection) -> String {
         Overlap => "Two marks reach one location by different paths. Unmark one and review again",
         Unexpected => "Directory contents changed. Rescan before retrying",
         Protected => "Protected location, home directory or account restriction",
+        UnverifiedTemp => "Protected location. Only items inside your verified macOS temporary folder qualify here",
         #[cfg(any(target_os = "linux", test))]
         ProtectedAlias => "This entry also appears in a protected location",
         #[cfg(any(target_os = "linux", test))]

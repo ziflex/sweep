@@ -1,0 +1,25 @@
+--- a/src/platform/linux/removal.rs
++++ b/src/platform/linux/removal.rs
+@@ -626,6 +626,13 @@
+             self.times.files += 1;
+         }
++        #[cfg(test)]
++        let t = std::time::Instant::now();
+         self.mount_paths()?
+             .verify(current.mnt_id, &path, &self.home_paths, cancel)?;
++        #[cfg(test)]
++        if !n.is_dir() {
++            self.times.mount_verify_ns += t.elapsed().as_nanos();
++            self.times.mount_checks += 1;
++        }
+         let mut changed = false;
+
+--- a/src/execute/mod.rs
++++ b/src/execute/mod.rs
+@@ -845,4 +845,6 @@
+     pub listings: usize,
+     pub calls: usize,
++    pub(crate) mount_verify_ns: u128,
++    pub(crate) mount_checks: usize,
+     pub(crate) binding_ns: u128,
+     #[cfg(target_os = "macos")]

@@ -3,6 +3,7 @@ use crate::platform::Meta;
 use crate::storage::{ChildSpec, ScanBuilder, ScanInfo};
 
 mod continuation;
+mod temporary;
 
 const TOP: AllocId = AllocId {
     dev: 1,

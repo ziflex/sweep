@@ -1218,6 +1218,7 @@ fn nested_classification_is_advisory_and_paths_are_escaped() {
             pipes: 0,
             roots: original.roots.clone(),
             warnings: vec![String::new(); n],
+            includes_temp: original.includes_temp,
             classified: true,
             contents: None,
         }));
@@ -1239,12 +1240,18 @@ fn nested_classification_is_advisory_and_paths_are_escaped() {
         stats: original.stats,
         total: 123456789,
         pipes: 12345678,
+        includes_temp: true,
         roots: original.roots.clone(),
         warnings: vec![String::new(); 100],
         classified: true,
         contents: None,
     };
     let lines = crate::tui::views::preview_lines(&long, 40);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == "Temporary files may still be in use.")
+    );
     assert!(lines.iter().any(|line| line == "123456789 entries"));
     assert!(lines.iter().any(|line| line == "100 label warnings"));
     t.rt.app.sweep.preview = Some(Arc::new(long));

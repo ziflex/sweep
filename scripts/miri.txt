@@ -423,6 +423,7 @@ storage::locate::tests::nested_trees_attach_to_their_placeholder_whatever_the_or
 storage::locate::tests::requested_roots_are_entry_points_at_their_resolved_path
 
 A arena Exercise compact records, contiguous children, name offsets, allocation keys and partial state.
+storage::tests::attached_roots_preserve_disagreement_across_arena_and_recorded_parents
 storage::tests::attribution_skips_and_paths
 storage::tests::child_lookup_is_exact_bytewise
 storage::tests::filesystem_boundaries_need_examined_entries_and_cost_nothing_when_absent
@@ -664,6 +665,11 @@ execute::tests::epoch_directory_review_partitions_only_unverified_groups
 execute::tests::only_attested_epoch_entries_are_reviewable
 execute::tests::a_reported_epoch_above_a_tree_needs_the_scan_record
 execute::tests::component_and_protection_boundaries
+execute::tests::temporary::independent_directory_and_every_observed_prefix_must_agree
+execute::tests::temporary::relative_requests_start_at_the_scan_directory_even_without_evidence
+execute::tests::temporary::separate_file_roots_must_agree_on_a_parent_below_temp
+execute::tests::temporary::strict_native_descendants_only_and_no_linux_exception
+platform::user_temp::tests::uid_and_uuid_determine_both_components_without_fallback
 execute::tests::continuation::cancellation_and_uncertainty_after_a_denial_prevent_further_dispatch
 execute::tests::continuation::independent_roots_and_denied_directory_calls_are_isolated
 execute::tests::continuation::inspection_and_later_drift_still_stop_the_batch
@@ -779,6 +785,19 @@ tui::sweep::tests::refresh::search_details_never_transfer_to_a_replacement_or_th
 tui::sweep::tests::refresh::temporary_measure_for_shared_allocations_respects_later_input
 tui::sweep::tests::refresh::tree_times_are_read_free_and_wait_for_a_fresh_projection
 tui::sweep::tests::refresh::volume_figures_require_a_fresh_lookup_after_manual_sweep
+tui::sweep::tests::remaining::temporary::a_covered_root_cannot_lose_conflicting_temp_ancestry
+tui::sweep::tests::remaining::temporary::a_materialized_system_link_must_match_the_independent_observation
+tui::sweep::tests::remaining::temporary::a_removed_direct_root_does_not_disqualify_its_surviving_sibling
+tui::sweep::tests::remaining::temporary::a_stopped_split_with_lost_evidence_still_allows_independent_review
+tui::sweep::tests::remaining::temporary::an_enclosing_link_cannot_redirect_a_temp_selection
+tui::sweep::tests::remaining::temporary::an_incomplete_sibling_chain_cannot_hide_a_conflicting_user_directory
+tui::sweep::tests::remaining::temporary::cancelling_a_delayed_temp_read_publishes_the_complete_scan_without_it
+tui::sweep::tests::remaining::temporary::protected_groups_never_promote_nested_temp_marks
+tui::sweep::tests::remaining::temporary::rescan_and_failed_refresh_require_fresh_temp_evidence_and_confirmation
+tui::sweep::tests::remaining::temporary::separate_trees_and_sibling_roots_must_agree_on_shared_directories
+tui::sweep::tests::remaining::temporary::sibling_roots_outside_folders_must_agree_on_shared_ancestors
+tui::sweep::tests::remaining::temporary::tmpdir_cannot_supply_missing_evidence_or_move_the_exception
+tui::sweep::tests::remaining::temporary::verified_temp_selection_requires_confirmation_and_refresh
 tui::sweep::tests::remaining::both_reviews_use_only_the_snapshot
 tui::sweep::tests::remaining::direct_root_uses_its_recorded_parent_mode
 tui::sweep::tests::remaining::mixed_split_and_whole_blockers_explain_both

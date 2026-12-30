@@ -266,6 +266,15 @@ mod native {
         );
     }
 
+    fn wait_for_listing(pty: &mut Pty) {
+        // The progress screen can show ~/root/fresh as the current path
+        // while the temporary directory check is pending. Only the listing
+        // has a directory row and accepts the Artifacts shortcut.
+        pty.wait_screen(150, 32, |s| {
+            s.contains("fresh/") && s.contains("Space select")
+        });
+    }
+
     fn exercise(case: Case, measure: bool) -> Duration {
         use Case::*;
         let dir = tempfile::tempdir().unwrap();
@@ -315,7 +324,7 @@ mod native {
         pty.wait_for(b"\x1b[?1049h");
         let passive = matches!(case, Passive | Disabled);
         if passive {
-            pty.wait_for(b"fresh");
+            wait_for_listing(&mut pty);
         }
         let mut members = ready(
             &listener,
@@ -368,7 +377,8 @@ mod native {
                     for m in &mut fresh {
                         m.gate.write_all(b"r").unwrap();
                     }
-                    pty.wait_screen(150, 32, |s| s.contains("fresh"));
+
+                    wait_for_listing(&mut pty);
                     pty.send(b"6");
                     pty.wait_screen(150, 32, |s| {
                         s.contains("Storage by ecosystem") && s.contains(" Go")

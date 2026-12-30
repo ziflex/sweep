@@ -20,6 +20,7 @@ mod result;
 
 pub use builder::{CapacityError, ChildSpec, ScanBuilder};
 pub use locate::{EntryPoint, EntryPoints, Lookup};
+pub(crate) use result::DarwinTemp;
 pub use result::{AllocId, LinkGroup, MemoryUsage, Node, ScanIdentity, ScanInfo, ScanResult};
 
 use crate::platform::{ErrClass, FsError};
@@ -234,6 +235,15 @@ impl RootStatus {
             RootStatus::NotScanned => "not_scanned",
         }
     }
+}
+
+/// A disagreement between an explicit root and the tree that absorbed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RootConflict {
+    /// Missing samples or different depths prevent aligning the chains.
+    Incomplete,
+    /// Parent steps to the highest disagreement, zero for the root alone.
+    At(usize),
 }
 
 /// A requested root and how it maps onto the storage model. Requested names

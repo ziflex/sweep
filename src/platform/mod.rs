@@ -26,6 +26,7 @@ pub mod mountinfo;
 pub mod procfs;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) mod signals;
+pub(crate) mod user_temp;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
