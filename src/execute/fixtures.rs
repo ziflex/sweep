@@ -729,7 +729,11 @@ fn changes_protection_and_interruption() {
                     if p.phase == Phase::Removing && p.counts.removed == 1 {
                         match case {
                             "cancel" => token.cancel(),
-                            "partial" => fs::write(dir.join("._new"), b"new").unwrap(),
+                            "partial" => {
+                                fs::write(dir.join("._new"), b"new").unwrap();
+                                // Test drift before b, even in the first unlink's clock tick.
+                                continuation::touch_folder(&dir);
+                            }
                             "during" => fs::write(&b, b"concurrent modification").unwrap(),
                             _ => {}
                         }
@@ -754,7 +758,11 @@ fn changes_protection_and_interruption() {
                 assert_eq!(fs::read(control).unwrap(), b"unchanged");
                 assert!(dir.try_exists().unwrap());
                 match case {
-                    "partial" => assert_eq!(fs::read(dir.join("._new")).unwrap(), b"new"),
+                    "partial" => {
+                        assert_eq!(report.attempts().len(), 1);
+                        assert_eq!(fs::read(&b).unwrap(), b"unchanged");
+                        assert_eq!(fs::read(dir.join("._new")).unwrap(), b"new");
+                    }
                     "late" => assert_eq!(fs::read(dir.join("._late")).unwrap(), b"x"),
                     "replace" => assert_eq!(fs::read(&b).unwrap(), b"new"),
                     "substitute" => assert!(fs::symlink_metadata(&b).unwrap().is_symlink()),

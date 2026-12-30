@@ -7,7 +7,7 @@ use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 
-pub(super) fn run(root: &Path, launch: impl FnOnce(fn(&mut Session))) {
+pub(super) fn run(root: &Path, launch: impl FnOnce(&dyn Fn(&mut Session))) {
     let build = root.join("build-socket");
     let downloads = build.join("downloads");
     let archive = downloads.join("archive");
@@ -24,7 +24,27 @@ pub(super) fn run(root: &Path, launch: impl FnOnce(fn(&mut Session))) {
     fs::rename(short, &socket).unwrap();
     let kept = [&build, &run, &socket];
     let before = kept.map(|p| identity(p));
-    launch(confirm);
+    let proposed = [&archive, &downloads, &trace];
+    let original = proposed.map(|p| identity(p));
+    let expected = proposed.map(|p| p.to_str().unwrap()).concat();
+    launch(&|s| {
+        s.key(b" ", "1 selected");
+        review(s, &expected);
+        s.key(b"\r", "? help");
+        s.wait("1 selected");
+        assert_eq!(kept.map(|p| identity(p)), before);
+        assert_eq!(proposed.map(|p| identity(p)), original);
+
+        review(s, &expected);
+        s.key(b"\x1b[C", "Cancel    [ Delete ]");
+        s.sync();
+        s.key(b"\r", "3 confirmed removed");
+        s.wait("Measurements refreshed");
+        s.key(b"1", "Selected path");
+        s.key(b"V", "3 confirmed removed");
+        s.wait("s-1234abcd");
+        s.key(b"1", "Selected path");
+    });
     assert_eq!(kept.map(|p| identity(p)), before);
     assert!(
         fs::symlink_metadata(&socket)
@@ -35,36 +55,18 @@ pub(super) fn run(root: &Path, launch: impl FnOnce(fn(&mut Session))) {
     assert!(!downloads.try_exists().unwrap() && !trace.try_exists().unwrap());
 }
 
-fn confirm(s: &mut Session) {
-    s.key(b" ", "1 selected");
-
-    for cancel in [true, false] {
-        s.key(b"W", "s Review remaining");
-        s.wait("1 selected · 2 to review");
-        s.wait("s-1234abcd");
-        s.key(b"s", "[ Cancel ]    Delete");
-        s.wait("3 entries · 2 roots");
-        s.until("exact deletion order", |screen| {
-            let Some((_, order)) = screen.split_once("deletion order") else {
-                return false;
-            };
-            let paths = order.lines().map(str::trim).collect::<String>();
-            paths.contains("downloads/archive") && paths.contains("run/trace.log")
-        });
-        s.sync();
-
-        if cancel {
-            s.key(b"\r", "? help");
-            s.wait("1 selected");
-        }
-    }
-
-    s.key(b"\x1b[C", "Cancel    [ Delete ]");
-    s.sync();
-    s.key(b"\r", "3 confirmed removed");
-    s.wait("Measurements refreshed");
-    s.key(b"1", "Selected path");
-    s.key(b"V", "3 confirmed removed");
+fn review(s: &mut Session, expected: &str) {
+    s.key(b"W", "s Review remaining");
+    s.wait("1 selected · 2 to review");
     s.wait("s-1234abcd");
-    s.key(b"1", "Selected path");
+    s.key(b"s", "[ Cancel ]    Delete");
+    s.wait("3 entries · 2 roots");
+    // Long temporary paths can wrap. Compare all three names in order,
+    // including the directory as a separate operation after its child.
+    s.until("exact deletion order", |screen| {
+        let (_, rows) = screen.split_once("deletion order").unwrap_or_default();
+        let (paths, _) = rows.split_once("[ Cancel ]").unwrap_or_default();
+        paths.lines().map(str::trim).collect::<String>() == expected
+    });
+    s.sync();
 }

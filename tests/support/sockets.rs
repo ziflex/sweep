@@ -6,6 +6,54 @@ use crate::tui::Harness;
 use ratatui::crossterm::event::KeyCode;
 use std::os::unix::fs::FileTypeExt;
 
+#[derive(Clone, Copy)]
+enum Case {
+    Unchanged,
+    Replacement,
+    NewChild,
+}
+
+impl Case {
+    fn check_receipt(self, r: &Report, order: [NodeId; 3]) {
+        assert_eq!(r.request.roots(), [order[1], order[2]]);
+        assert_eq!(r.request.order(), order);
+        let calls = r
+            .entries()
+            .filter_map(|(id, outcome)| matches!(outcome, Outcome::Attempted(_)).then_some(id))
+            .collect::<Vec<_>>();
+
+        match self {
+            Self::Unchanged => {
+                assert_eq!(r.stopped, None);
+                assert_eq!(calls, order);
+                assert_eq!(
+                    r.counts(),
+                    Counts {
+                        removed: 3,
+                        ..Counts::default()
+                    }
+                );
+            }
+            Self::Replacement => {
+                assert_eq!(calls, order[..2]);
+                assert!(r.partial());
+                assert_eq!(r.unattempted(), [order[2]]);
+            }
+            Self::NewChild => {
+                assert_eq!(calls, [order[2]]);
+                assert_eq!(
+                    r.counts(),
+                    Counts {
+                        skipped: 2,
+                        removed: 1,
+                        ..Counts::default()
+                    }
+                );
+            }
+        }
+    }
+}
+
 pub(super) fn interactive(
     base: &Path,
     explore: impl Fn(&Path) -> Harness,
@@ -60,11 +108,18 @@ fn finish(t: &mut Harness) {
     assert_eq!(t.app().generation, generation + 1);
 }
 
-#[derive(Clone, Copy)]
-enum Case {
-    Unchanged,
-    Replacement,
-    NewChild,
+fn review_nested(t: &mut Harness, proposed: [&Path; 3], order: [NodeId; 3]) {
+    let screen = review(t, "3 entries · 2 roots");
+    let (_, rows) = screen.split_once("deletion order").unwrap();
+    let (operations, _) = rows.split_once("[ Cancel ]").unwrap();
+    assert!(screen.contains("Toolbox/run/s-1234abcd"));
+    let paths = operations
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    assert_eq!(paths, proposed.map(|p| p.to_str().unwrap()));
+    assert_eq!(t.app().selection.set, [order[1], order[2]].into());
 }
 
 fn nested(
@@ -91,8 +146,8 @@ fn nested(
 
     let survivors = [&root, &run, &kept, &sentinel];
     let saved = survivors.map(|p| identity(p));
-    let proposed = [&archive, &downloads, &trace];
-    let original = proposed.map(|p| identity(p));
+    let proposed: [&Path; 3] = [&archive, &downloads, &trace];
+    let original = proposed.map(identity);
     let mut t = explore(home);
     let before = t.app().result().unwrap().clone();
     let order = proposed.map(|p| id(&before, p));
@@ -100,17 +155,8 @@ fn nested(
     mark(&mut t, &root);
 
     for cancel in [true, false] {
-        let screen = review(&mut t, "3 entries · 2 roots");
-        let (_, operations) = screen.split_once("deletion order").unwrap();
-        assert!(screen.contains("Toolbox/run/s-1234abcd"));
-        assert!(!operations.contains("s-1234abcd"));
-
-        for path in proposed {
-            assert!(operations.contains(path.to_str().unwrap()), "{operations}");
-        }
-
-        assert_eq!(t.app().selection.set, [order[1], order[2]].into());
-        assert_eq!(proposed.map(|p| identity(p)), original);
+        review_nested(&mut t, proposed, order);
+        assert_eq!(proposed.map(identity), original);
         assert_eq!(survivors.map(|p| identity(p)), saved);
 
         if cancel {
@@ -138,13 +184,7 @@ fn nested(
     };
 
     finish(&mut t);
-    let r = t.app().sweep_receipt();
-    assert_eq!(r.request.roots(), [order[1], order[2]]);
-    assert_eq!(r.request.order(), order);
-    let calls = r
-        .entries()
-        .filter_map(|(id, outcome)| matches!(outcome, Outcome::Attempted(_)).then_some(id))
-        .collect::<Vec<_>>();
+    case.check_receipt(t.app().sweep_receipt(), order);
     let fresh = t.app().result().unwrap();
     assert_ne!(before.identity(), fresh.identity());
     assert_eq!(survivors.map(|p| identity(p)), saved);
@@ -160,15 +200,6 @@ fn nested(
 
     match case {
         Case::Unchanged => {
-            assert_eq!(r.stopped, None);
-            assert_eq!(calls, order);
-            assert_eq!(
-                r.counts(),
-                Counts {
-                    removed: 3,
-                    ..Counts::default()
-                }
-            );
             assert_eq!((fresh.totals().files, fresh.totals().others), (1, 1));
             assert!(fresh.totals().logical < before.totals().logical);
             assert!(fresh.totals().allocated < before.totals().allocated);
@@ -184,9 +215,6 @@ fn nested(
             }
         }
         Case::Replacement => {
-            assert_eq!(calls, order[..2]);
-            assert!(r.partial());
-            assert_eq!(r.unattempted(), [order[2]]);
             assert_eq!(Some(identity(&trace)), changed);
             assert!(
                 fs::symlink_metadata(&trace)
@@ -198,15 +226,6 @@ fn nested(
             assert!(!downloads.try_exists().unwrap());
         }
         Case::NewChild => {
-            assert_eq!(calls, [order[2]]);
-            assert_eq!(
-                r.counts(),
-                Counts {
-                    skipped: 2,
-                    removed: 1,
-                    ..Counts::default()
-                }
-            );
             assert_eq!(identity(&archive), original[0]);
             assert_eq!(identity(&downloads), original[1]);
             assert_eq!(Some(identity(&new)), changed);
