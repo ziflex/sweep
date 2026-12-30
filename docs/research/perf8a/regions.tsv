@@ -1,0 +1,56 @@
+tree	mode	stage	region	virtual	resident	dirty	count
+long	direct	0	MALLOC_LARGE	18.6M	18.6M	18.6M	6
+long	direct	0	MALLOC_LARGE (empty)	17.4M	11.7M	11.7M	6
+long	direct	5	MALLOC_LARGE	18.6M	18.6M	18.6M	6
+long	direct	5	MALLOC_LARGE (empty)	110.5M	104.8M	104.8M	36
+long	direct	10	MALLOC_LARGE	18.6M	18.6M	18.6M	6
+long	direct	10	MALLOC_LARGE (empty)	203.5M	197.8M	197.8M	66
+long	direct	20	MALLOC_LARGE	18.6M	18.6M	18.6M	5
+long	direct	20	MALLOC_LARGE (empty)	186.0M	183.0M	183.0M	58
+long	direct	idle	MALLOC_LARGE	18.6M	18.6M	18.6M	5
+long	direct	idle	MALLOC_LARGE (empty)	186.0M	183.0M	183.0M	58
+long	direct	after	MALLOC_LARGE	18.6M	18.6M	18.6M	5
+long	direct	after	MALLOC_LARGE (empty)	186.0M	183.0M	183.0M	58
+long	review	0	MALLOC_LARGE	18.6M	18.6M	18.6M	6
+long	review	0	MALLOC_LARGE (empty)	17.4M	11.7M	11.7M	6
+long	review	5	MALLOC_LARGE	18.6M	18.6M	18.6M	6
+long	review	5	MALLOC_LARGE (empty)	110.5M	104.8M	104.8M	36
+long	review	10	MALLOC_LARGE	18.6M	18.6M	18.6M	7
+long	review	10	MALLOC_LARGE (empty)	188.5M	182.1M	182.1M	62
+long	review	20	MALLOC_LARGE	18.6M	18.6M	18.6M	8
+long	review	20	MALLOC_LARGE (empty)	153.2M	150.2M	150.2M	64
+long	review	20	MALLOC_REALLOC (empty)	2416K	2416K	2416K	1
+long	review	idle	MALLOC_LARGE	18.6M	18.6M	18.6M	8
+long	review	idle	MALLOC_LARGE (empty)	153.2M	150.2M	150.2M	64
+long	review	idle	MALLOC_REALLOC (empty)	2416K	2416K	2416K	1
+long	review	after	MALLOC_LARGE	18.6M	18.6M	18.6M	8
+long	review	after	MALLOC_LARGE (empty)	153.2M	150.2M	150.2M	64
+long	review	after	MALLOC_REALLOC (empty)	2416K	2416K	2416K	1
+large	review	0	MALLOC_LARGE	37.8M	37.8M	37.8M	4
+large	review	0	MALLOC_LARGE (empty)	50.3M	37.3M	37.3M	7
+large	review	5	MALLOC_LARGE	37.8M	37.8M	37.8M	5
+large	review	5	MALLOC_LARGE (empty)	251.2M	222.6M	222.6M	42
+large	review	10	MALLOC_LARGE	37.8M	37.8M	37.8M	5
+large	review	10	MALLOC_LARGE (empty)	460.1M	411.5M	411.5M	72
+large	review	20	MALLOC_LARGE	37.8M	37.8M	37.8M	5
+large	review	20	MALLOC_LARGE (empty)	871.6M	787.6M	787.6M	130
+large	review	idle	MALLOC_LARGE	37.8M	37.8M	37.8M	5
+large	review	idle	MALLOC_LARGE (empty)	871.6M	787.6M	787.6M	130
+large	review	after	MALLOC_LARGE	37.8M	37.8M	37.8M	5
+large	review	after	MALLOC_LARGE (empty)	871.6M	787.6M	787.6M	130
+large	direct	0	MALLOC_LARGE	37.8M	37.8M	37.8M	4
+large	direct	0	MALLOC_LARGE (empty)	50.3M	37.3M	37.3M	7
+large	direct	5	MALLOC_LARGE	37.8M	37.8M	37.8M	5
+large	direct	5	MALLOC_LARGE (empty)	271.1M	228.4M	228.4M	44
+large	direct	10	MALLOC_LARGE	37.8M	37.8M	37.8M	6
+large	direct	10	MALLOC_LARGE (empty)	380.2M	336.7M	336.7M	64
+large	direct	10	MALLOC_REALLOC (empty)	33.9M	28.9M	28.9M	3
+large	direct	20	MALLOC_LARGE	37.8M	37.8M	37.8M	8
+large	direct	20	MALLOC_LARGE (empty)	142.7M	109.7M	109.7M	33
+large	direct	20	MALLOC_REALLOC (empty)	218.8M	191.1M	191.1M	35
+large	direct	idle	MALLOC_LARGE	37.8M	37.8M	37.8M	8
+large	direct	idle	MALLOC_LARGE (empty)	142.7M	109.7M	109.7M	33
+large	direct	idle	MALLOC_REALLOC (empty)	218.8M	191.1M	191.1M	35
+large	direct	after	MALLOC_LARGE	37.8M	37.8M	37.8M	8
+large	direct	after	MALLOC_LARGE (empty)	142.7M	109.7M	109.7M	33
+large	direct	after	MALLOC_REALLOC (empty)	218.8M	191.1M	191.1M	35

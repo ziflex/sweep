@@ -82,6 +82,9 @@ with the same cycle and trial counts. See the
 
 ## Recommended next experiment
 
+[PERF.8a](../perf8a/README.md) follows up on this recommendation with
+native heap and VM measurements and a paired release comparison.
+
 Start on macOS with the large and long fixtures. Record native heap bytes
 in use and allocated, VM region sizes and physical footprint for the same
 PID after each install. Capture `vmmap -summary` and allocator statistics
