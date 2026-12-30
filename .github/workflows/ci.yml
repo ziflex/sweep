@@ -94,6 +94,7 @@ jobs:
         run: |
           cargo test --locked --lib --bins --tests --examples 2>&1 | tee "$RUNNER_TEMP/native.log"
           grep -F 'test execute::fixtures::named_pipes ... ok' "$RUNNER_TEMP/native.log"
+          grep -F 'test execute::fixtures::interactive_socket_review ... ok' "$RUNNER_TEMP/native.log"
       - name: Darwin qualification tests (metadata of /usr and /Library/Apple only)
         run: cargo test --locked --test darwin -- --ignored
       - name: Explorer (TestBackend goldens, runtime, pseudoterminal incl. bare sweep)
@@ -298,6 +299,7 @@ jobs:
             execute::linux_fixtures::interactive_changed_ancestor \
             execute::linux_fixtures::interactive_permission_denial \
             execute::linux_fixtures::interactive_review_remaining \
+            execute::linux_fixtures::interactive_socket_review \
             execute::linux_fixtures::interactive_native_sweep; do
             grep -q "test $t ... ok" "$RUNNER_TEMP/native.log" || { echo "::error::$t did not pass"; exit 1; }
           done
