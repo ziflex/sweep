@@ -1,25 +1,25 @@
 class Sweep < Formula
   desc "Storage analyzer for developer machines"
   homepage "https://github.com/ziflex/sweep"
-  version "0.1.0"
+  version "0.2.0"
   license "MIT"
 
   on_macos do
     depends_on arch: :arm64
-    url "https://github.com/ziflex/sweep/releases/download/v0.1.0/sweep-0.1.0-aarch64-apple-darwin.zip"
-    sha256 "a9837935e8b4bf55497f7a59ca3cfc48003c3832d368247a69020def0e99f38c"
+    url "https://github.com/ziflex/sweep/releases/download/v0.2.0/sweep-0.2.0-aarch64-apple-darwin.zip"
+    sha256 "6c6552898adec443268693acaac49d1cee89f281401ff8db85e7de70738beb2b"
   end
 
   on_linux do
     on_arm do
       depends_on arch: :arm64
-      url "https://github.com/ziflex/sweep/releases/download/v0.1.0/sweep-0.1.0-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "685051f7c0bab62887d24a7770ab305e3f0037aa18fc3980ef63914488f5fd57"
+      url "https://github.com/ziflex/sweep/releases/download/v0.2.0/sweep-0.2.0-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "14b187849cd423a42435af04535ca9f481a00714cf64ad19aad1f8394d0c1429"
     end
     on_intel do
       depends_on arch: :x86_64
-      url "https://github.com/ziflex/sweep/releases/download/v0.1.0/sweep-0.1.0-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "af6c1643ab8f64f1d6d8ebac151a7b0997914ed04476fd9935a4018d306caacf"
+      url "https://github.com/ziflex/sweep/releases/download/v0.2.0/sweep-0.2.0-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "64fb4370f3e9f217859ca347e2962af468ed5ec2939a1bcd1f0fd3f3fe7fdbc8"
     end
   end
 
