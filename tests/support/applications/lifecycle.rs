@@ -163,6 +163,8 @@ fn receive_index(t: &mut Harness) -> DriverEvent {
 fn assert_waiting_for_frame(t: &mut Harness) {
     for event in [
         TerminalEvent::Paste("ignore".into()),
+        TerminalEvent::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
+        TerminalEvent::Key(KeyEvent::new(KeyCode::Char('W'), KeyModifiers::NONE)),
         TerminalEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
         TerminalEvent::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
     ] {
@@ -453,4 +455,68 @@ fn a_nested_desktop_source_must_keep_the_confirmed_spelling() {
         assert_eq!(reads.len(), if rename { 1 } else { 2 });
         assert!(!reads.iter().any(|p| p.starts_with("/tree/other")));
     }
+}
+
+#[test]
+fn a_directory_rescan_that_replaces_the_open_browser_needs_a_new_frame() {
+    let f = atlas();
+    let mut t = f.harness(Linux, 3);
+    choose_files(&mut t);
+    installed(&mut t);
+    t.chars("1");
+    assert_eq!(t.app().view, View::Overview);
+    let path = highlighted_path(&t);
+    let mut gate = f.fs.gate(&path);
+    t.chars("R");
+    gate.entered.recv_timeout(WAIT).unwrap();
+    t.chars("A");
+    assert_eq!(t.app().mode, Mode::Applications);
+    assert!(t.render().contains("Atlas"));
+
+    gate.release();
+    assert!(t.settle());
+    assert_eq!(t.app().mode, Mode::Normal);
+    assert_eq!(res(&t).roots().len(), 1);
+    assert_eq!(res(&t).roots()[0].requested, Path::new(&path));
+    assert_waiting_for_frame(&mut t);
+    assert!(t.app().selection.set.is_empty());
+
+    t.render();
+    let (tx, rx) = bounded(1);
+    tx.send(TerminalEvent::Key(KeyEvent::new(
+        KeyCode::Char(' '),
+        KeyModifiers::NONE,
+    )))
+    .unwrap();
+    let mark = queued_input(&mut t, &rx).unwrap();
+    t.send(mark);
+    assert_eq!(t.app().selection.set.len(), 1);
+}
+
+#[test]
+fn a_redirected_parent_refuses_a_rescan_without_listing_or_suggesting_a_scope_change() {
+    let f = atlas();
+    f.fs.mkdir_all("/other/files");
+    let mut t = f.harness(Linux, 2);
+    choose_files(&mut t);
+    installed(&mut t);
+    let before = res(&t);
+    let opened = f.fs.opened();
+
+    f.fs.rename("/opt", "/original");
+    f.fs.symlink("/opt", "/other");
+    t.chars("r");
+    let frame = installed(&mut t);
+    assert!(
+        frame.contains("Application locations changed") && !frame.contains("O to review"),
+        "{frame}"
+    );
+    assert!(Arc::ptr_eq(&before, &res(&t)));
+    assert_eq!(f.fs.opened(), opened);
+
+    f.fs.remove("/opt");
+    f.fs.rename("/original", "/opt");
+    t.chars("r");
+    assert!(installed(&mut t).contains(OLD));
+    assert!(!Arc::ptr_eq(&before, &res(&t)));
 }

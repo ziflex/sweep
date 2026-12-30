@@ -55,12 +55,14 @@ pub(super) fn collect(
         let node = scan.node(id);
 
         let record = recheck(lookup, id, record, &mut verified);
-        // Reserve the desktop ID even when the higher file is unusable,
-        // stale, Hidden or not an Application. Never promote a fallback.
-        let priority = *first.get(node.name_bytes()).unwrap_or(&priority);
-        first
-            .entry(node.name_bytes())
-            .or_insert_with(|| match &record {
+        // Keep the first verified reservation, even for a stale or hidden
+        // launcher. An uncertain earlier source leaves this one uncertain,
+        // but cannot undo its precedence over still lower sources.
+        let prior = first.entry(node.name_bytes()).or_insert(priority);
+        let priority = *prior;
+
+        if !matches!(priority, Priority::Shadowed { .. }) {
+            *prior = match &record {
                 Err(Gap::Hidden) => Priority::Shadowed {
                     by: root,
                     masked: true,
@@ -70,7 +72,8 @@ pub(super) fn collect(
                     by: root,
                     masked: launcher.as_ref().is_some_and(|r| r.entry.hidden),
                 },
-            });
+            };
+        }
 
         let (declared, target) = match record {
             Ok(None) => continue,

@@ -462,7 +462,7 @@ fn generation<P: Provider>(
             }
 
             return out.send(failed(
-                "Locations changed · O to review".into(),
+                "Application locations changed".into(),
                 s.cancel.is_cancelled(),
             ));
         }

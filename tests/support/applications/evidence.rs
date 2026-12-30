@@ -476,15 +476,80 @@ fn the_primary_label_prefers_an_active_name_without_reordering_masked_sources() 
         "[Desktop Entry]\nHidden=true\n",
     );
     f.desktop(SYSTEM, "a", "Old", "/opt/files/Current");
-    f.desktop(SYSTEM, "b", "Current", "/opt/files/Current");
+    f.desktop(SYSTEM, "b", "Preferred", "/opt/files/Current");
     let mut t = f.harness(Linux, 3);
     choose_files(&mut t);
     let frame = installed(&mut t);
     assert!(
-        frame.contains("Current · 2 refs") && !frame.contains("Old ·"),
+        frame.contains("Preferred · 2 refs") && !frame.contains("Old ·"),
         "{frame}"
     );
     let evidence = assert_entry(&mut t, "/opt/files/Current", "file size");
     assert!(evidence.contains("Shadowed by source 1 · Hidden=true"));
-    assert!(evidence.find("Name · Old").unwrap() < evidence.find("Name · Current").unwrap());
+    assert!(evidence.find("Name · Old").unwrap() < evidence.find("Name · Preferred").unwrap());
+}
+
+#[test]
+fn missing_active_names_cannot_promote_a_shadowed_name() {
+    for name in ["", "Name=\n", "Name=  \n", "Name=\\s\\s\n"] {
+        let f = Fixture::new();
+        f.fs.file("/opt/files/Current", 12, 12);
+        f.record(
+            "/user/applications/a.desktop",
+            "[Desktop Entry]\nHidden=true\n",
+        );
+        f.desktop(SYSTEM, "a", "Old", "/opt/files/Current");
+        f.record(
+            "/system/applications/b.desktop",
+            &format!("[Desktop Entry]\nType=Application\n{name}Exec=/opt/files/Current\n"),
+        );
+
+        let mut t = f.harness(Linux, 3);
+        choose_files(&mut t);
+        let frame = installed(&mut t);
+        assert!(
+            frame.contains("Current · 2 refs") && !frame.contains("Old ·"),
+            "{frame}"
+        );
+        let info = assert_entry(&mut t, "/opt/files/Current", "file size");
+        assert!(info.contains("Shadowed by source 1 · Hidden=true"));
+        assert!(info.find("Name · Old").unwrap() < info.find("Desktop ID · b.desktop").unwrap());
+
+        // Another name in the same active class is still usable.
+        f.desktop(SYSTEM, "c", "Named", "/opt/files/Current");
+        t.chars("r");
+        assert!(installed(&mut t).contains("Named · 3 refs"));
+    }
+}
+
+#[test]
+fn a_known_reservation_still_shadows_lower_ids_after_an_uncertain_source() {
+    for mask in [false, true] {
+        let f = Fixture::new();
+        f.fs.file("/opt/files/Final", 12, 12);
+        f.record(
+            "/user/applications/a.desktop",
+            "[Desktop Entry]\nType=Malformed\n",
+        );
+
+        let target = if mask {
+            "/opt/files/Gone\nHidden=true"
+        } else {
+            "/opt/files/Gone"
+        };
+
+        f.desktop(SYSTEM, "a", "Middle", target);
+        f.desktop("/third", "a", "Last", "/opt/files/Final");
+        let mut t = f.harness(Linux, 2);
+        preview(&mut t);
+        add(&mut t, "a", "/third");
+        add(&mut t, "f", FILES);
+        begin(&mut t);
+        let frame = installed(&mut t);
+        assert!(frame.contains("Priority ? · Middle"), "{frame}");
+        assert!(frame.contains("Shadowed · Last"), "{frame}");
+        let info = assert_entry(&mut t, "/opt/files/Final", "file size");
+        assert!(info.contains("Shadowed by source 2"), "{info}");
+        assert_eq!(info.contains("Hidden=true"), mask, "{info}");
+    }
 }

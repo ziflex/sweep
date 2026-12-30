@@ -1189,15 +1189,19 @@ impl App {
             return self.retain_rescan(Some(reason));
         }
 
+        // A highlighted directory rescan can also displace a browser
+        // reopened while that scan was pending. Do not deliver its queued
+        // keys to the replacement, even when the new scope is ordinary.
+        if applications.is_some() || self.applications.index.is_some() {
+            self.scope_frame = ScopeFrame::Waiting;
+        }
+
         let show =
             self.mode == Mode::Applications || self.switching.is_some() || self.data.is_none();
         self.invalidate_applications();
         self.load(result, labels, locations);
 
         if let Some(index) = applications {
-            // A rescan can change which entry Enter reveals. Discard
-            // queued input until the new comparison has reached the terminal.
-            self.scope_frame = ScopeFrame::Waiting;
             self.applications.index = Some(index);
 
             if show {

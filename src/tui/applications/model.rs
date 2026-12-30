@@ -215,26 +215,28 @@ fn measured_size(
 }
 
 fn label(row: &Row, path: &str) -> String {
-    // Display active names first without changing the evidence order.
+    // Rank the sources before looking for a name. A nameless active
+    // launcher must not inherit a masked name from another desktop ID.
     let declared = row
         .references
         .iter()
-        .filter_map(|reference| {
-            let name = match reference.declared.as_ref()? {
-                Declaration::Bundle(bundle) => bundle.name.as_deref(),
-                Declaration::Desktop(desktop) => desktop.name.as_deref(),
-            }?;
-
+        .map(|reference| {
             let rank = match reference.priority {
                 None | Some(Priority::First) => 0,
                 Some(Priority::Shadowed { .. }) => 2,
                 _ => 1,
             };
 
-            (!name.trim().is_empty()).then_some((rank, name))
+            let name = match &reference.declared {
+                Some(Declaration::Bundle(bundle)) => bundle.name.as_deref(),
+                Some(Declaration::Desktop(desktop)) => desktop.name.as_deref(),
+                None => None,
+            };
+
+            (rank, name.filter(|s| !s.trim().is_empty()))
         })
-        .min_by_key(|&(rank, _)| rank)
-        .map(|(_, name)| name);
+        .min_by_key(|&(rank, name)| (rank, name.is_none()))
+        .and_then(|(_, name)| name);
     let label = declared.map_or_else(
         || {
             row.path

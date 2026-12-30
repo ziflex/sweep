@@ -90,12 +90,18 @@ fn inspection_never_requests_removal_and_projection_drops_visits() {
 
 #[test]
 fn mandatory_refresh_accepts_the_missing_last_application_location() {
+    for redirect in [false, true] {
+        refresh_last_location(redirect);
+    }
+}
+
+fn refresh_last_location(redirect: bool) {
     let Case { mut t, fs, .. } = case(Behavior::Remove, false);
-    fs.mkdir_all("/apps/Atlas.app");
+    fs.mkdir_all("/selected/apps/Atlas.app");
     t.chars("OG");
     t.key(KeyCode::Enter);
     t.render();
-    t.chars("xa/apps");
+    t.chars("xa/selected/apps");
     t.key(KeyCode::Enter);
     t.key(KeyCode::Right);
     assert!(t.render().contains("[Scan]"));
@@ -106,12 +112,34 @@ fn mandatory_refresh_accepts_the_missing_last_application_location() {
     t.key(KeyCode::Esc);
     t.chars("1 ");
     assert!(t.settle());
-    assert_eq!(t.app().selection.set, [node(&t, "/apps")].into());
-    let mut gate = blocked_at(&mut t, &fs, "/apps");
+    assert_eq!(t.app().selection.set, [node(&t, "/selected/apps")].into());
+    let mut gate = blocked_at(&mut t, &fs, "/selected/apps");
     assert!(t.render().contains("2 confirmed removed"));
     t.chars("1");
     assert!(t.app().provisional());
+    let opened = fs.opened();
+
+    if redirect {
+        fs.rename("/selected", "/original");
+        fs.mkdir_all("/other/apps").symlink("/selected", "/other");
+    }
+
     gate.release();
+
+    if redirect {
+        assert!(t.pump_until(WAIT, |a| a.report_state() == ReportState::Retry));
+        let frame = t.render();
+        assert!(
+            frame.contains("Application locations changed") && !frame.contains("O to review"),
+            "{frame}"
+        );
+        assert!(t.app().provisional());
+        assert_eq!(fs.opened(), opened);
+        fs.remove("/selected");
+        fs.rename("/original", "/selected");
+        t.chars("r");
+    }
+
     assert!(t.settle());
     assert!(!t.app().provisional(), "{}", t.render());
     let fresh = t.app().result().unwrap();
