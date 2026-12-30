@@ -90,6 +90,8 @@ def independent(fs, roots, view):
         if path in paths:
             return
         paths.add(path)
+        start_l, start_a, _ = totals
+        entry = view["/" + str(path.relative_to(fs))]
         info = path.lstat()
         key = (info.st_dev, info.st_ino)
         totals[0] += info.st_size
@@ -101,10 +103,12 @@ def independent(fs, roots, view):
             try:
                 children = list(path.iterdir())
             except PermissionError:
-                assert view["/" + str(path.relative_to(fs))]["state"] == "unreadable"
-                return
+                assert entry["state"] == "unreadable"
+                children = []
             for child in children:
                 visit(child)
+        assert entry["logical_bytes"] == totals[0] - start_l
+        assert entry["allocated_bytes"] == totals[1] - start_a
 
     for root in roots:
         visit(fs / root[1:])
@@ -142,6 +146,15 @@ def one_case(base, case):
             if path in view:
                 node = (fs / path[1:]).lstat()
                 assert identity == [node.st_dev, node.st_ino]
+        for app_id, _, _, target in facts["refs"].values():
+            if target and app_id in answers:
+                assert target in answers[app_id]
+        # Keep the underlying scan measurement independent of the helper's response.
+        account["measured"] = {path: [view[path][k] for k in ("logical_bytes", "allocated_bytes", "complete")]
+                               for path in facts["payloads"]}
+        assert account["measured"] == facts["payloads"]
+        for path, record in facts["data"].items():
+            assert record[2:] == [view[path][k] for k in ("logical_bytes", "allocated_bytes", "complete")]
         assert all(path in view and view[path]["kind"] == "file" for path in facts["reads"])
         assert not any(path.startswith("/unselected/") for path in view)
         row = {"case": case, "scan": account, "evidence": facts}

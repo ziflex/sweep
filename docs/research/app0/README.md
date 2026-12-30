@@ -163,8 +163,8 @@ scan identity or prove such a live binding.
 The [paired measurements](results.md#paired-cost) add two metadata reads
 (653 B) on macOS and three (208 B) on [Linux](results.md#paired-cost-1).
 Adding 3,000 unrelated files left those counts unchanged. In-memory matching
-and bounded reads inside Python took a median 0.40 to 2.14 ms on macOS
-and 0.18 to 1.66 ms on Linux across the two shapes. JSON transfer and
+and bounded reads inside Python took a median 0.35 to 2.11 ms on macOS
+and 0.18 to 1.65 ms on Linux across the two shapes. JSON transfer and
 helper startup cost more. This supports narrowing the lookup. It cannot
 predict integrated startup latency or memory use.
 

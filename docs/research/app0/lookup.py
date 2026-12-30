@@ -42,6 +42,11 @@ class Lookup:
         return sorted(p for p in self.view
                       if p.rpartition("/")[0] == root and p.endswith(suffix))
 
+    def scanned(self, path, kind):
+        # A listing can retain a kind even after its metadata lookup failed.
+        node = self.view.get(path)
+        return node is not None and node["kind"] == kind and node["state"] == "scanned"
+
     def measure(self, name):
         node = self.view[name]
         return [node["logical_bytes"], node["allocated_bytes"], node["complete"]]
@@ -49,7 +54,7 @@ class Lookup:
     def read(self, path, header=False):
         """Only names from the scan. Reject all links, including parent links."""
         node = self.view.get(path)
-        if node is None or node["kind"] != "file" or node["state"] != "scanned":
+        if not self.scanned(path, "file"):
             self.gaps[path] = "missing" if node is None else "wrong kind"
             return None
         size = node["logical_bytes"]
@@ -132,8 +137,8 @@ class Lookup:
         target = path + "/Contents/MacOS/" + exe
         source = "binary" if raw.startswith(b"bplist00") else "XML"
         self.refs[info] = [app, name, source, path]
-        if self.view.get(target, {}).get("kind") != "file":
-            self.gaps[target] = "no main file"
+        if not self.scanned(target, "file"):
+            self.gaps[target] = "no measured main file"
             self.refs[info][-1] = None
             return
         self.payloads[path] = self.measure(path)
@@ -176,7 +181,7 @@ class Lookup:
             value = env.get(f"XDG_{key.upper()}_HOME", "")
             bases[key] = value if value.startswith("/") else "/home/" + default
         for path in self.children("/opt") + self.children("/home/bin"):
-            if self.view[path]["kind"] != "file":
+            if not self.scanned(path, "file"):
                 continue
             if path.endswith(".AppImage"):
                 prefix = self.read(path, header=True)
@@ -197,23 +202,23 @@ class Lookup:
         self.payloads = {p: v for p, v in self.payloads.items() if p.endswith(".AppImage") or p in refs}
         for kind, root in bases.items():
             for path in self.children(root):
-                if self.view[path]["kind"] == "dir" and path != bases["data"] + "/applications":
+                if self.scanned(path, "dir") and path != bases["data"] + "/applications":
                     self.data[path] = [kind, None, *self.measure(path)]
         for root in self.children("/home/.var/app"):
             path = root + "/cache"
             app = root.rsplit("/", 1)[1]
-            if ID.fullmatch(app) and self.view.get(path, {}).get("kind") == "dir":
+            if ID.fullmatch(app) and self.scanned(path, "dir"):
                 self.data[path] = ["flatpak cache", app, *self.measure(path)]
 
     def mac(self):
         for root in ("/Applications", "/home/Applications", "/System/Applications"):
             for path in self.children(root, ".app"):
-                if self.view[path]["kind"] == "dir":
+                if self.scanned(path, "dir"):
                     self.bundle(path, root == "/System/Applications")
         for folder in ("Caches", "Application Support", "Preferences", "Logs", "Containers", "Group Containers"):
             prefs = folder == "Preferences"
             for path in self.children("/home/Library/" + folder, ".plist" if prefs else ""):
-                if self.view[path]["kind"] != ("file" if prefs else "dir"):
+                if not self.scanned(path, "file" if prefs else "dir"):
                     continue
                 app = path.rsplit("/", 1)[1]
                 if prefs:

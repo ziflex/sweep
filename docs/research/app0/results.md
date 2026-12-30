@@ -24,7 +24,7 @@ See the [study](README.md) for scope, measurement definitions and limitations.
 | fifo | unresolved | 1 · 1 | unresolved | wrong kind | complete |
 | symlink | unresolved | 1 · 1 | unresolved | wrong kind | complete |
 | escape | unresolved | 1 · 2 | unresolved | invalid plist | complete |
-| missing-target | unknown size | 1 · 2 | unknown size | org.example.Atlas XML, no main file | complete |
+| missing-target | unknown size | 1 · 2 | unknown size | org.example.Atlas XML, no measured main file | complete |
 | suffix | one visible | 2 · 2 | one visible | org.example.Atlas XML, missing | complete |
 | system | one visible | 3 · 3 | one visible | org.example.Atlas XML, org.example.Clock XML, system scope | complete |
 
@@ -62,8 +62,8 @@ Cache unique in the full scan was 8192 B.
 
 | Extra files | Entries | Allocated B | Scan ms (base / plus) | Scan peak MiB (base / plus) | Decode + bridge ms | Helper ms | Within helper ms | Helper peak MiB | Reads / B | Full plus ms |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 0 | 47 | 102400 | 13.209 / 15.542 | 8.578 / 8.578 | 1.090 | 36.462 | 0.403 | 16.914 | 2 / 653 | 55.553 |
-| 3000 | 3077 | 12390400 | 16.934 / 17.101 | 9.305 / 9.312 | 44.807 | 40.754 | 2.141 | 19.617 | 2 / 653 | 102.325 |
+| 0 | 47 | 102400 | 9.850 / 9.932 | 8.508 / 8.539 | 0.995 | 31.114 | 0.347 | 16.984 | 2 / 653 | 42.129 |
+| 3000 | 3077 | 12390400 | 16.768 / 17.275 | 9.320 / 9.297 | 46.112 | 40.715 | 2.113 | 19.516 | 2 / 653 | 104.608 |
 
 ## Linux
 
@@ -130,5 +130,5 @@ Cache unique in the full scan was 20480 B.
 
 | Extra files | Entries | Allocated B | Scan ms (base / plus) | Scan peak MiB (base / plus) | Decode + bridge ms | Helper ms | Within helper ms | Helper peak MiB | Reads / B | Full plus ms |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 0 | 34 | 172032 | 1.845 / 1.761 | 10.924 / 11.020 | 0.495 | 14.463 | 0.176 | 12.393 | 3 / 208 | 16.419 |
-| 3000 | 3064 | 12582912 | 6.221 / 6.042 | 11.395 / 11.371 | 32.717 | 19.899 | 1.663 | 13.818 | 3 / 208 | 58.767 |
+| 0 | 34 | 172032 | 2.099 / 1.852 | 11.021 / 10.996 | 0.510 | 13.938 | 0.177 | 12.949 | 3 / 208 | 16.363 |
+| 3000 | 3064 | 12582912 | 6.270 / 5.902 | 11.365 / 11.371 | 32.575 | 19.738 | 1.650 | 14.287 | 3 / 208 | 58.380 |

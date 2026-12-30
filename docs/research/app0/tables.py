@@ -37,6 +37,40 @@ def decision(facts, scan):
     return "none here"
 
 
+def expected_refs(case, mac, first, second, beacon, info):
+    # Independently spell out which declarations survive and what each must bind.
+    duplicate = case in ("duplicate", "namesake", "lost-root")
+    other = OTHER if case == "namesake" else ATLAS
+    no_record = BAD | {"absent", "elsewhere", "denied", "lost-root"}
+    if mac:
+        plist = "/Contents/Info.plist"
+        refs = {beacon + plist: [BEACON, "Beacon", "binary", beacon]}
+        if case not in no_record | {"escape"}:
+            refs[info] = [ATLAS, "Atlas", "XML", None if case == "missing-target" else first]
+        if duplicate:
+            refs[second + plist] = [other, "Atlas", "binary", second]
+        if case == "system":
+            clock = "/System/Applications/Clock.app"
+            refs[clock + plist] = ["org.example.Clock", "Clock", "XML", clock]
+        return refs
+
+    user = "/redirect/data/applications" if case == "override" else "/home/.local/share/applications"
+    refs = {f"{user}/{BEACON}.desktop": [BEACON, "Beacon", "no-display", beacon]}
+    if case not in no_record:
+        shadow = case in ("duplicate", "hidden", "priority")
+        unresolved = case in ("missing-target", "bad-image", "escape", "complex")
+        refs[info] = [ATLAS, "Atlas", "shadowed" if shadow else "first", None if unresolved else first]
+    if duplicate:
+        refs[f"{user}/{other}.desktop"] = [other, "Atlas", "first", second]
+    if case == "two-refs":
+        refs[f"{user}/{ATLAS}.Edit.desktop"] = [ATLAS + ".Edit", "Atlas Editor", "first", first]
+    if case == "hidden":
+        refs[f"{user}/{ATLAS}.desktop"] = [ATLAS, "Atlas", "hidden", first]
+    if case == "priority":
+        refs[f"{user}/{ATLAS}.desktop"] = [ATLAS, "Atlas", "first", None]
+    return refs
+
+
 def verify_case(row, mac):
     case, s, f = row["case"], row["scan"], row["evidence"]
     expected = "unresolved" if case in BAD else EXPECTED[case]
@@ -66,17 +100,14 @@ def verify_case(row, mac):
     if case == "system":
         files.add("/System/Applications/Clock.app")
     assert set(f["payloads"]) == files, case
-    refs = list(f["refs"].values())
-    assert [BEACON, "Beacon", "binary" if mac else "no-display", beacon] in refs
-    if case in ("duplicate", "namesake", "lost-root"):
-        assert [OTHER if case == "namesake" else ATLAS, "Atlas", "binary" if mac else "first", second] in refs
+    if f["payloads"] != s["measured"]:
+        raise ValueError(f"{case} measurement mismatch")
+    if f["refs"] != expected_refs(case, mac, first, second, beacon, info):
+        raise ValueError(f"{case} reference mismatch")
+    if second in files:
         assert f["payloads"][second][0] >= 24577
-    if case in ("duplicate", "priority", "hidden") and not mac:
-        assert f["refs"][info] == [ATLAS, "Atlas", "shadowed", first]
     if case == "bad-image":
         assert row["rejected_file_bytes"] == 0 and f["gaps"][first] == "no type 2 marker"
-    if case == "two-refs":
-        assert sum(ref[3] == first for ref in refs) == 2
     if case in ("oversized", "fifo", "symlink", "changed", "missing"):
         assert info not in f["reads"]
     if case in BAD and (mac or case != "missing"):

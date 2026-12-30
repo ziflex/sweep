@@ -39,8 +39,14 @@ cp -R "$d" "$fresh/study"
   cd "$fresh/study"
   python3 -B tables.py . > ../rebuilt.md
   cmp results.md ../rebuilt.md
+  python3 -B controls.py
 )
 ```
+
+The [offline controls](controls.py) redirect one declaration to its
+same-name neighbour on each platform and separately corrupt an allocated size. They
+also simulate a measured zero, a partially readable bundle and unmeasured
+targets. Only scanned regular files can establish a binding.
 
 The following negative control changes one **observed association** in
 the scratch copy only. Expect the comparison to reject it specifically.
@@ -140,8 +146,9 @@ table reproduction uses the saved rows above.
    its own temporary fixtures.
 6. For the independent accounting check, walk only the explicit roots
    with `lstat`, retain each path once, compare membership to the full
-   view and sum sizes and `st_blocks × 512`, including directories. Dedup
-   by device and inode only within each stable generated tree. Both link
+   view and check logical and allocated bytes at each node. Sum sizes and
+   `st_blocks × 512`, including directories. Deduplicate by device and
+   inode only within each stable generated tree. Both link
    paths must have the same nonempty scan birth timestamp and link count
    two. Sweep itself uses [birth-aware identity](../../architecture.md#three-identities).
    This check cannot validate inode reuse, aliases, live races or mounts.
@@ -166,7 +173,8 @@ cancellation.
 [Mac cases](macos/cases.jsonl) and [Linux cases](linux/cases.jsonl) each
 hold one JSON object per line. `scan` records selected coverage, overlap,
 issue counts, link paths and both triples in logical, allocated, unique
-order. `evidence.payloads` maps paths to logical bytes, allocated bytes
+order. `scan.measured` retains the underlying scan values for comparison
+with the helper. `evidence.payloads` maps paths to logical bytes, allocated bytes
 and completeness. `data` prefixes that triple with a role and optional
 identifier hint. `refs` maps metadata paths to ID (desktop filename stem on
 Linux), display name, format or precedence, and bound path or null.
@@ -176,7 +184,9 @@ retains simulated manager alternatives. `gaps` explains unsupported evidence.
 histories, appended by the driver.
 
 [The verifier](tables.py) compares the observed Atlas decision with
-independent case expectations. “One visible” means one path with a matching
+independent case expectations, including every declaration’s source path,
+identifier, name, format or precedence and exact target or null.
+“One visible” means one path with a matching
 declaration, even if another source is inaccessible. “Two paths” includes
 a shadowed declaration. “Masked” concerns the launcher. “Unresolved”
 withholds identity. “Complete” concerns selected scan coverage only.
