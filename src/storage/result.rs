@@ -653,7 +653,6 @@ impl ScanResult {
 
     /// The parent was either listed by this scan or recorded immediately
     /// above an explicit root. Never infer a mount from an allocation ID.
-    #[cfg(target_os = "linux")]
     pub(crate) fn parent_mount(&self, node: Node<'_>) -> Option<u64> {
         match node.parent() {
             Some(id) => self.directory_mount(id),
@@ -661,7 +660,6 @@ impl ScanResult {
         }
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn directory_mount(&self, id: NodeId) -> Option<u64> {
         self.directory_mounts
             .get(self.nodes[id.index()].stats as usize)

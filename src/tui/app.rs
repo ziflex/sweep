@@ -132,6 +132,7 @@ pub struct Config {
 /// Inputs to [`App::update`].
 #[derive(Debug)]
 pub enum Msg {
+    ApplicationLocations(super::driver::Locations),
     Key(KeyEvent),
     Paste(String),
     Resize(u16, u16),
@@ -162,6 +163,7 @@ pub enum Component {
 /// Side effects requested by [`App::update`].
 #[derive(Debug, Clone)]
 pub enum Effect {
+    PreviewApplications,
     /// Start generation `generation` (cancelling and aborting the previous).
     Start {
         generation: u64,
@@ -291,6 +293,7 @@ pub enum Mode {
     Normal,
     Scope(Box<Chooser>),
     Diagnostics,
+    Applications,
     Input {
         kind: InputKind,
         error: Option<String>,
@@ -648,6 +651,7 @@ pub struct App {
     pub(super) previous_paths: Vec<PathBuf>,
     pub(super) switching: Option<Proposal>,
     pub(super) scope_frame: ScopeFrame,
+    pub(super) applications: super::applications::Browser,
     pub theme: super::Theme,
     /// The platform whose wording and actions this session follows.
     pub platform: crate::platform::Platform,
@@ -709,6 +713,7 @@ impl App {
             previous_paths: Vec::new(),
             switching: None,
             scope_frame: ScopeFrame::Unchanged,
+            applications: Default::default(),
             theme: cfg.theme,
             platform: cfg.platform,
             phase: Phase::Initializing,
@@ -825,6 +830,7 @@ impl App {
         };
 
         match msg {
+            Msg::ApplicationLocations(locations) => self.application_preview(locations, false),
             Msg::Key(k) => {
                 if k.kind != KeyEventKind::Release && !self.sweep_key(k) {
                     self.key(k);
@@ -842,6 +848,7 @@ impl App {
                 self.refresh_help();
                 self.clamp_all();
                 self.resize_diagnostics();
+                self.resize_applications();
             }
             Msg::Tick => {}
             Msg::Driver(e) => self.driver(e),
@@ -908,7 +915,7 @@ impl App {
     /// (reset when it changes) and inside the content (after resizes).
     fn sync_details(&mut self) {
         // The ordinary panel is suspended while Diagnostics owns the screen.
-        if self.mode == Mode::Diagnostics {
+        if matches!(self.mode, Mode::Diagnostics | Mode::Applications) {
             return;
         }
         if self.view == View::Review {
@@ -1040,8 +1047,7 @@ impl App {
         let confirmed_defaults = self
             .switching
             .as_ref()
-            .filter(|_| request.scope == Scope::Defaults)
-            .map(|p| p.roots.clone());
+            .and_then(Proposal::confirmed_defaults);
 
         self.discard_preview();
         self.invalidate_live();
@@ -1076,6 +1082,13 @@ impl App {
             return; // a replaced generation: never overwrites newer state
         }
         match e {
+            DriverEvent::RevisedApplications { locations, .. }
+                if self.switching.is_some()
+                    && matches!(self.request.scope, Scope::Applications(_)) =>
+            {
+                self.restore_installed();
+                self.application_preview(locations, true);
+            }
             DriverEvent::Revised { roots, .. }
                 if self.switching.is_some() && self.request.scope == Scope::Defaults =>
             {
@@ -1093,35 +1106,19 @@ impl App {
                 labels,
                 locations,
                 ..
+            } if self.phase.scanning() && !matches!(self.request.scope, Scope::Applications(_)) => {
+                self.finished(result, labels, locations, None);
+            }
+            DriverEvent::Applications {
+                result,
+                locations,
+                index,
+                ..
             } if self.phase.scanning() => {
-                if self.refreshing() {
-                    if self.phase == Phase::Cancelling || result.info().interrupted {
-                        self.refresh_failed("Refresh cancelled");
-                    } else if self
-                        .result()
-                        .is_some_and(|old| old.identity() == result.identity())
-                    {
-                        self.refresh_failed("Refresh failed · no new scan");
-                    } else {
-                        self.load(result, labels, locations);
-                    }
-                } else if self.data.is_some()
-                    && (self.cancelled_rescan || result.info().interrupted)
+                if let Scope::Applications(selected) = &self.request.scope
+                    && index.matches(&result, selected)
                 {
-                    self.retain_rescan(None);
-                } else if let Some(proposal) = &self.switching {
-                    if self
-                        .result()
-                        .is_some_and(|old| old.identity() == result.identity())
-                    {
-                        self.retain_rescan(Some("No new scan"));
-                    } else if let Err(reason) = proposal.check(&result) {
-                        self.retain_rescan(Some(reason));
-                    } else {
-                        self.load(result, labels, locations);
-                    }
-                } else {
-                    self.load(result, labels, locations);
+                    self.finished(result, Arc::default(), locations, Some(index));
                 }
             }
             DriverEvent::Failed {
@@ -1152,6 +1149,54 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn finished(
+        &mut self,
+        result: Arc<ScanResult>,
+        labels: Arc<Vec<RootLabel>>,
+        locations: Arc<RegistryContext>,
+        applications: Option<Arc<super::applications::Index>>,
+    ) {
+        let repeated = self
+            .result()
+            .is_some_and(|old| old.identity() == result.identity());
+
+        if self.refreshing() {
+            if self.phase == Phase::Cancelling || result.info().interrupted {
+                return self.refresh_failed("Refresh cancelled");
+            }
+
+            if repeated {
+                return self.refresh_failed("Refresh failed · no new scan");
+            }
+        } else if self.data.is_some() && (self.cancelled_rescan || result.info().interrupted) {
+            return self.retain_rescan(None);
+        } else if let Some(proposal) = &self.switching {
+            if repeated {
+                return self.retain_rescan(Some("No new scan"));
+            }
+
+            if let Err(reason) = proposal.check(&result) {
+                return self.retain_rescan(Some(reason));
+            }
+        }
+
+        let show =
+            self.mode == Mode::Applications || self.switching.is_some() || self.data.is_none();
+        self.invalidate_applications();
+        self.load(result, labels, locations);
+
+        if let Some(index) = applications {
+            // A rescan can change which entry Enter reveals. Discard
+            // queued input until the new comparison has reached the terminal.
+            self.scope_frame = ScopeFrame::Waiting;
+            self.applications.index = Some(index);
+
+            if show {
+                self.open_applications();
+            }
         }
     }
 
@@ -1199,6 +1244,7 @@ impl App {
     /// Keep the arena and ordinary navigation. Invalidate every derived
     /// row and pending answer that could reintroduce a confirmed removal.
     pub(super) fn install_projection(&mut self, projection: Projection) {
+        self.invalidate_applications();
         self.invalidate_diagnostics();
         self.invalidate_live();
         self.invalidate_review();
@@ -1644,6 +1690,7 @@ impl App {
         match self.mode.clone() {
             Mode::Scope(chooser) => self.scope_key(chooser, k),
             Mode::Diagnostics => self.diagnostics_key(k),
+            Mode::Applications => self.applications_key(k),
             Mode::Normal => self.key_normal(k),
             Mode::Input { kind, .. } => self.key_input(kind, k),
             Mode::Filter(form) => form.key(self, k),
@@ -1811,6 +1858,9 @@ impl App {
         }
         match k.code {
             KeyCode::Char('O') if !self.details_focus => self.open_scope(),
+            KeyCode::Char('A') if !self.details_focus && self.view != View::Review => {
+                self.open_applications();
+            }
             KeyCode::Char('e') if self.view != View::Review && !self.details_focus => {
                 self.open_diagnostics();
             }
@@ -1865,6 +1915,8 @@ impl App {
                     self.details = false;
                 } else if self.diagnostics.visiting() {
                     self.return_to_diagnostics();
+                } else if self.applications.visiting() {
+                    self.return_to_applications();
                 } else if self.view == View::Explorer && !self.query.is_empty() {
                     self.query.clear();
                     self.refresh_listing();
@@ -2161,9 +2213,16 @@ impl App {
     }
 
     fn key_confirm(&mut self, c: Confirm, k: KeyEvent) {
+        let return_mode = if self.applications.confirming {
+            Mode::Applications
+        } else {
+            Mode::Normal
+        };
+
         match k.code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                self.mode = Mode::Normal;
+                self.applications.confirming = false;
+                self.mode = return_mode;
                 match c {
                     Confirm::ClearSelection => {
                         self.selection = SelectionState::default();
@@ -2173,7 +2232,8 @@ impl App {
                 }
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
-                self.mode = Mode::Normal
+                self.applications.confirming = false;
+                self.mode = return_mode;
             }
             _ => {}
         }
@@ -3002,7 +3062,7 @@ impl App {
 
     // ------------------------------------------------------------- rescan
 
-    fn request_rescan(&mut self, r: Arc<ScanRequest>) {
+    pub(super) fn request_rescan(&mut self, r: Arc<ScanRequest>) {
         if self.scanner_lost || (self.selection.set.is_empty() && self.review.selected() == 0) {
             self.rescan(r);
         } else {

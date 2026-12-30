@@ -1,0 +1,10 @@
+ Applications  read-only Allocated ↓
+ 2 measured · 1 unknown · c gaps
+›     8.2 KB file size Beacon
+      4.1 KB file size Atlas · 2 refs
+  Installation size unknown  Other
+
+
+
+ 1/3  /opt/files/Beacon
+ ↑↓ · i info · Enter · S sort · ? · Esc

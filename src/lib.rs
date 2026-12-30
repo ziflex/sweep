@@ -9,6 +9,7 @@
 //! wires commands. [`targets`] names well-known locations. Only an explicitly confirmed
 //! interactive Sweep can invoke the private executor. See docs/execution.md.
 
+mod applications;
 mod capacity;
 pub mod classify;
 pub mod cli;

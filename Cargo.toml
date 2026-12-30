@@ -47,6 +47,8 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm"]
 # (docs/architecture.md, technology decisions).
 crossterm = { version = "0.29", default-features = false, features = ["use-dev-tty"] }
 unicode-width = "0.2"
+# Bounded read-only XML for application property lists. No DTD resolution.
+roxmltree = { version = "0.21.3", default-features = false }
 
 # On macOS and Linux, the binary (`main.rs`) installs the termination listener
 # and each explorer session registers a resize watch. Other platforms print an

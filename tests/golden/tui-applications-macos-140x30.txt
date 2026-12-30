@@ -1,0 +1,30 @@
+ Applications · Details  read-only
+ 2 measured · 0 unknown · selected locations only · c coverage
+›      33.0 KB  bundle     Atlas           …u/Applications/Renamed.app│ Path · /home/u/Applications/Renamed.app
+        8.7 KB  bundle     Atlas           /Applications/Atlas.app    │ Measured bundle · 33027 B allocated
+                                                                      │ Logical · 100259 B
+                                                                      │ Traversal complete for this path
+                                                                      │ Bundle tree · includes embedded helpers
+                                                                      │ Installation method unknown
+                                                                      │ 1 source record
+                                                                      │ Allocation counts per path. Sharing, clones and snapshots can
+                                                                      │ change what would be freed.
+                                                                      │ c shows all selected locations and coverage gaps.
+                                                                      │
+                                                                      │ Source 2 · /home/u/Applications/Renamed.app/Contents/Info.plist
+                                                                      │ XML · CFBundlePackageType = APPL
+                                                                      │ CFBundleIdentifier · org.example.Atlas
+                                                                      │ Main · Contents/MacOS/Atlas
+                                                                      │ Declared name · Atlas
+
+
+
+
+
+
+
+
+
+
+ 0 above · 0 below
+ ↑↓ scroll · Enter reveal · [ ] sources · ? help · Esc back

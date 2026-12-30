@@ -28,6 +28,10 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     ("[ ]", "previous / next requested location"),
     (
+        "O → Applications…",
+        "compare copies · A reopens the list · ? for controls",
+    ),
+    (
         "e",
         "scan Diagnostics · Enter lists a cause · f filters by requested root",
     ),

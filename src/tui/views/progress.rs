@@ -79,6 +79,7 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
                 None => " Discovering the default targets".to_string(),
             },
             crate::tui::driver::Scope::Home(_) => " Scanning Home".to_string(),
+            crate::tui::driver::Scope::Applications(_) => " Scanning applications".to_string(),
             crate::tui::driver::Scope::Paths(p) => format!(
                 " Scanning {}",
                 p.iter()

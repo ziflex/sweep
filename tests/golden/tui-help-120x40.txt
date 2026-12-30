@@ -8,6 +8,7 @@
           │ Enter → l          open directory · go to an entry's location · details of a file                │
           │ ← h Backspace      parent directory (from a top-level location: overview)                        │
           │ [ ]                previous / next requested location                                            │
+          │ O → Applications…  compare copies · A reopens the list · ? for controls                          │
           │ e                  scan Diagnostics · Enter lists a cause · f filters by requested root          │
           │ In issues          i shows the full record · Enter reveals its location · Esc goes back          │
           │ Tab Shift+Tab 1-7  views: overview, explorer, largest files, selection, search, artifacts, review│
@@ -34,7 +35,6 @@
           │ x / Ctrl+C         cancel active Sweep · Ctrl+C while cancelling quits                           │
           │ During refresh     edit unfinished marks · sizes are estimates · W needs a fresh scan            │
           │ U                  clear the selection (asks first)                                              │
-          │ i                  details of the highlighted entry (panel on wide terminals)                    │
           └──────────────────────────────────────────────────────────────────────────────────────────────────┘
  ● 1 selected · 420.0 MB allocated
  ↑↓ scroll · PgUp/PgDn page · Home/End first/last · Esc close

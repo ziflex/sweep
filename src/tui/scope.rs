@@ -1,8 +1,8 @@
 //! The scope chooser works entirely from the installed scan. Keep the
 //! native paths separate from the wrapped, terminal-safe preview rows.
 
-use super::app::{App, Loaded, Mode, Msg, Phase, scroll_key};
-use super::driver::Scope;
+use super::app::{App, Effect, Loaded, Mode, Msg, Phase, scroll_key};
+use super::driver::{Locations, Scope};
 use super::{text, views};
 use crate::platform::Kind;
 use crate::storage::{RootStatus, ScanResult, State};
@@ -60,6 +60,7 @@ pub(super) enum Choice {
     Home,
     Directory,
     Previous,
+    Applications,
 }
 
 impl Choice {
@@ -69,41 +70,75 @@ impl Choice {
             Self::Home => "Home",
             Self::Directory => "Directory…",
             Self::Previous => "Previous paths",
+            Self::Applications => "Applications…",
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Proposal {
-    pub choice: Choice,
-    pub roots: Arc<[PathBuf]>,
+pub(super) enum Proposal {
+    Defaults(Arc<[PathBuf]>),
+    Home(PathBuf),
+    Directory(PathBuf),
+    Previous(Arc<[PathBuf]>),
+    Applications(Locations),
 }
 
 impl Proposal {
+    fn roots(&self) -> &[PathBuf] {
+        match self {
+            Self::Defaults(paths) | Self::Previous(paths) => paths,
+            Self::Home(path) | Self::Directory(path) => std::slice::from_ref(path),
+            Self::Applications(locations) => &locations.paths,
+        }
+    }
+
+    pub(super) fn confirmed_defaults(&self) -> Option<Arc<[PathBuf]>> {
+        match self {
+            Self::Defaults(paths) => Some(paths.clone()),
+            Self::Applications(locations) => Some(locations.paths.clone()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn locations(&self) -> Option<&Locations> {
+        match self {
+            Self::Applications(locations) => Some(locations),
+            _ => None,
+        }
+    }
+
     fn scope(&self) -> Scope {
-        match self.choice {
-            Choice::Defaults => Scope::Defaults,
-            Choice::Home => Scope::Home(self.roots[0].clone()),
-            Choice::Directory | Choice::Previous => Scope::Paths(self.roots.to_vec()),
+        match self {
+            Self::Defaults(_) => Scope::Defaults,
+            Self::Home(path) => Scope::Home(path.clone()),
+            Self::Directory(_) | Self::Previous(_) => Scope::Paths(self.roots().to_vec()),
+            Self::Applications(locations) => Scope::Applications(locations.clone()),
         }
     }
 
     pub(super) fn title(&self) -> String {
-        match self.choice {
-            Choice::Defaults | Choice::Home => self.choice.label().into(),
-            _ if self.roots.len() == 1 => "Selected path".into(),
-            _ => format!("Selected paths ({})", self.roots.len()),
+        match self {
+            Self::Applications(_) => "Applications".into(),
+            Self::Home(_) => Choice::Home.label().into(),
+            Self::Defaults(_) => Choice::Defaults.label().into(),
+            _ if self.roots().len() == 1 => "Selected path".into(),
+            _ => format!("Selected paths ({})", self.roots().len()),
         }
     }
 
     // A failed root can have a tree and metadata but no listing. An empty
     // committed directory is usable, as is a listing with a readable prefix.
     pub(super) fn check(&self, result: &ScanResult) -> Result<(), &'static str> {
+        if let Self::Applications(locations) = self {
+            return locations.check(result);
+        }
+
         let roots = result.roots();
 
-        if self.roots.is_empty()
+        if self.roots().is_empty()
             || !self
-                .roots
+                .roots()
                 .iter()
                 .map(|p| p.as_os_str())
                 .eq(roots.iter().map(|r| r.requested.as_os_str()))
@@ -111,7 +146,7 @@ impl Proposal {
             return Err("Unexpected scan locations");
         }
 
-        if self.choice == Choice::Directory {
+        if matches!(self, Self::Directory(_)) {
             let root = &roots[0];
 
             let Some(id) = root.node else {
@@ -144,6 +179,10 @@ impl Proposal {
 pub(super) enum Page {
     Menu,
     Directory,
+    Location {
+        locations: Locations,
+        files: bool,
+    },
     Preview {
         proposal: Proposal,
         rows: Arc<[String]>,
@@ -172,26 +211,28 @@ impl Chooser {
     }
 
     fn propose(&self, app: &App, data: &Loaded) -> Result<Proposal, String> {
-        let roots: Vec<PathBuf> = match self.choice {
+        let proposal = match self.choice {
             Choice::Defaults => {
                 app.scope_home.require().map_err(|e| e.to_string())?;
                 // Context anchors (e.g. personal folders) belong only to
                 // classification. They must never become traversal roots.
                 let ids = crate::targets::registry_ids(app.platform);
-                data.locations
+                let roots = data
+                    .locations
                     .locations()
                     .targets
                     .iter()
                     .filter(|(id, _, _)| ids.contains(id))
                     .map(|(_, bytes, _)| PathBuf::from(OsStr::from_bytes(bytes)))
-                    .collect()
+                    .collect();
+                Proposal::Defaults(roots)
             }
-            Choice::Home => vec![
+            Choice::Home => Proposal::Home(
                 app.scope_home
                     .require()
                     .map_err(|e| e.to_string())?
                     .to_owned(),
-            ],
+            ),
             Choice::Directory => {
                 let path = app
                     .scope_home
@@ -202,14 +243,10 @@ impl Chooser {
                     return Err("Use an absolute path, ~ or ~/…".into());
                 }
 
-                vec![path]
+                Proposal::Directory(path)
             }
-            Choice::Previous => app.previous_paths.clone(),
-        };
-
-        let proposal = Proposal {
-            choice: self.choice,
-            roots: roots.into(),
+            Choice::Previous => Proposal::Previous(app.previous_paths.clone().into()),
+            Choice::Applications => return Err("Choose application locations".into()),
         };
 
         if proposal.scope() == data.request.scope {
@@ -220,7 +257,11 @@ impl Chooser {
     }
 
     fn preview(&mut self, app: &App, proposal: Proposal, revised: bool) {
-        let scan = !revised && app.selection.set.is_empty() && app.review.selected() == 0;
+        let scan = !revised
+            && app.selection.set.is_empty()
+            && app.review.selected() == 0
+            && proposal.locations().is_none_or(Locations::can_scan);
+        self.note = None;
         self.page = Page::Preview {
             proposal,
             rows: Arc::default(),
@@ -245,12 +286,15 @@ impl Chooser {
         let anchor = rows.iter().take(*top).map(String::len).sum::<usize>();
         let width = usize::from(size.0.clamp(views::MIN_WIDTH, 100) - 2);
         *rows = proposal
-            .roots
+            .roots()
             .iter()
             .enumerate()
             .flat_map(|(i, p)| {
                 let path = text::display(p.as_os_str().as_bytes());
-                views::details::wrap(&format!("{}. {path}", i + 1), width)
+                let role = proposal
+                    .locations()
+                    .map_or_else(String::new, |l| format!("{} · ", l.role(i)));
+                views::details::wrap(&format!("{}. {role}{path}", i + 1), width)
             })
             .collect();
         let mut bytes = 0;
@@ -286,7 +330,7 @@ impl Chooser {
     }
 
     pub(super) fn paste(&mut self, s: &str) {
-        if self.page != Page::Directory {
+        if !matches!(self.page, Page::Directory | Page::Location { .. }) {
             return;
         }
 
@@ -308,10 +352,16 @@ impl App {
             Choice::Home,
             Choice::Directory,
             Choice::Previous,
+            Choice::Applications,
         ];
 
         if self.previous_paths.is_empty() {
-            &ALL[..3]
+            &[
+                Choice::Defaults,
+                Choice::Home,
+                Choice::Directory,
+                Choice::Applications,
+            ]
         } else {
             ALL
         }
@@ -332,15 +382,22 @@ impl App {
 
     pub(super) fn revised_scope(&mut self, roots: Arc<[PathBuf]>) {
         let mut chooser = Chooser::new();
-        chooser.preview(
-            self,
-            Proposal {
-                choice: Choice::Defaults,
-                roots,
-            },
-            true,
-        );
+        chooser.preview(self, Proposal::Defaults(roots), true);
         self.mode = Mode::Scope(Box::new(chooser));
+    }
+
+    pub(super) fn application_preview(&mut self, locations: Locations, revised: bool) {
+        if !revised
+            && !matches!(&self.mode, Mode::Scope(c) if c.page == Page::Menu && c.choice == Choice::Applications)
+        {
+            return;
+        }
+
+        let mut chooser = Chooser::new();
+        chooser.choice = Choice::Applications;
+        chooser.preview(self, Proposal::Applications(locations), revised);
+        self.mode = Mode::Scope(Box::new(chooser));
+        self.invalidate_browsing_frame();
     }
 
     pub(super) fn scope_key(&mut self, mut chooser: Box<Chooser>, key: KeyEvent) {
@@ -351,6 +408,7 @@ impl App {
             && self.size.1 >= views::MIN_HEIGHT;
 
         match &mut chooser.page {
+            Page::Location { .. } => self.edit_location(&mut chooser, key, accept),
             Page::Menu | Page::Directory => {
                 let editing = chooser.page == Page::Directory;
 
@@ -366,6 +424,9 @@ impl App {
                     Enter if accept && !editing && chooser.choice == Choice::Directory => {
                         chooser.note = None;
                         chooser.page = Page::Directory;
+                    }
+                    Enter if accept && !editing && chooser.choice == Choice::Applications => {
+                        self.effects.push(Effect::PreviewApplications);
                     }
                     // A rejected paste must not submit the previous text.
                     Enter if editing && chooser.note.is_some() => {}
@@ -399,6 +460,9 @@ impl App {
                 top,
                 ..
             } => match key.code {
+                Char(c @ ('a' | 'f' | 'x' | '-')) if proposal.locations().is_some() => {
+                    self.change_locations(&mut chooser, c);
+                }
                 Esc => {
                     chooser.page = if chooser.choice == Choice::Directory {
                         Page::Directory
@@ -406,10 +470,22 @@ impl App {
                         Page::Menu
                     };
                 }
+                Right | Tab | BackTab if proposal.locations().is_some_and(|l| !l.can_scan()) => {}
                 Left => *scan = false,
                 Right => *scan = true,
                 Tab | BackTab => *scan = !*scan,
                 Enter if accept => {
+                    if *scan
+                        && let (Some(next), Scope::Applications(active)) =
+                            (proposal.locations(), &data.request.scope)
+                        && next.paths == active.paths
+                        && next.sources == active.sources
+                    {
+                        chooser.note = Some("Already active · A to browse, r rescan".into());
+                        self.mode = Mode::Scope(chooser);
+                        return;
+                    }
+
                     self.mode = Mode::Normal;
 
                     if *scan
@@ -436,5 +512,61 @@ impl App {
         }
 
         self.mode = Mode::Scope(chooser);
+    }
+
+    fn edit_location(&mut self, chooser: &mut Chooser, key: KeyEvent, accept: bool) {
+        let Page::Location { locations, files } = &mut chooser.page else {
+            return;
+        };
+
+        match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Enter if accept && chooser.note.is_none() => {
+                if let Err(error) = self
+                    .scope_home
+                    .expand(Path::new(&chooser.input))
+                    .map_err(|e| e.to_string())
+                    .and_then(|path| locations.add(path, *files).map_err(str::to_owned))
+                {
+                    chooser.note = Some(error);
+                    return;
+                }
+            }
+            _ => return chooser.edit(key),
+        }
+
+        let proposal = Proposal::Applications(locations.clone());
+        chooser.preview(self, proposal, false);
+        self.invalidate_browsing_frame();
+    }
+
+    fn change_locations(&mut self, chooser: &mut Chooser, action: char) {
+        let Page::Preview {
+            proposal: Proposal::Applications(locations),
+            ..
+        } = &chooser.page
+        else {
+            return;
+        };
+
+        let mut locations = locations.clone();
+
+        match action {
+            'x' => locations.clear(),
+            '-' => locations.remove_last(),
+            'f' if locations.platform != crate::platform::Platform::Linux => return,
+            _ => {
+                chooser.input.clear();
+                chooser.note = None;
+                chooser.page = Page::Location {
+                    locations,
+                    files: action == 'f',
+                };
+                return;
+            }
+        }
+
+        chooser.preview(self, Proposal::Applications(locations), false);
+        self.invalidate_browsing_frame();
     }
 }

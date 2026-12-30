@@ -23,6 +23,7 @@ One Cargo package: a library with a thin binary.
 src/main.rs                 signals, real dependencies, exit status (no logic)
 src/cli/                    clap commands; scan -> build report -> render; progress line; launches the explorer; probe admission
 src/tui/                    interactive explorer: state machine, scan driver, query worker, terminal, views
+src/applications/           chosen application locations, scan-bound record reads and portable parsers
 src/home.rs                 validated HOME value, tilde expansion and exclusion inputs kept for replay (no OS code)
 src/capacity.rs             bounded optional volume estimates for human output
 src/report/                 view model (depth/top/min-size/sort), text + JSON renderers, units
@@ -57,7 +58,8 @@ an edge here, with its reason below, in the change that introduces it.
 |---|---|
 | `main` | `cli`, `home`, `platform`, `scanner`, `tui` |
 | `cli` | `capacity`, `classify`, `home`, `plan`, `platform`, `report`, `scanner`, `storage`, `targets`, `tui` |
-| `tui` | `capacity`, `classify`, `home`, `plan`, `platform`, `policy`, `qualify`, `report`, `scanner`, `storage`, `targets` |
+| `tui` | `applications`, `capacity`, `classify`, `home`, `plan`, `platform`, `policy`, `qualify`, `report`, `scanner`, `storage`, `targets` |
+| `applications` | `platform`, `storage`, `targets` |
 | `tui::sweep` | `classify`, `execute`, `platform`, `scanner`, `storage` |
 | `report` | `classify`, `plan`, `platform`, `policy`, `storage`, `targets` |
 | `capacity` | `platform`, `scanner` |
@@ -85,6 +87,9 @@ part: traits, value types and parsers. What follows from the table:
   components whose native halves they implement: the scanner's provider,
   the configuration reads of `targets`, the observers of `qualify` and the
   removal adapters of `execute`. The portable part imports none of them.
+* `applications` checks platform evidence against storage entries and reuses
+  the bounded configuration walk from `targets`. Only the explorer requests
+  an application comparison. It has no connection to removal or policy.
 * `classify` reads `targets` types (registered locations), never the
   filesystem, and never `policy`. `policy` reads `classify`, never the
   reverse.
@@ -635,6 +640,56 @@ resolves configuration links. Namespace checks
 and scanner traversal retain their no-follow contract. See the
 [read and privacy limits](targets.md#configuration-read-contract) and
 [comparison rules](qualification.md#registry-comparison).
+
+### Application records
+
+The [application browser](tui.md#compare-applications) has a separate,
+explicit scope. The driver supplies a passive proposal from the session
+home and XDG environment. The user edits up to 64 ordered locations.
+The source count separates desktop directories from file directories.
+An edited source order stays fixed. On confirmation the driver rechecks
+unedited XDG suggestions and the scanner compares resolved path bytes
+with the proposal before scheduling a listing. A difference returns a new
+preview. A rescan keeps the confirmed locations and stops if a directory
+would resolve elsewhere. Ordinary scans keep their existing resolution
+rules. No record can supply a root, probe, command or additional scan.
+
+One cancellable job on the existing pool works from the finished arena.
+It looks only at direct source children. The scanner still covers the
+whole request with its normal boundaries, exclusions and worker count.
+The job joins an absolute desktop target through the scan's entry points,
+checking its exact parent, spelling and kind. A bundle needs the exact
+scanned `Contents/Info.plist` and `Contents/MacOS` entries. The join
+keeps one measurement per node and every contributing source. Desktop
+IDs follow request order even when workers finish in a different order.
+The [APP.0 cases](research/app0/README.md) explain the limits of those
+declarations.
+
+The native session supplies the [configuration reader's](targets.md#configuration-read-contract)
+descriptor operations. The application reader permits **zero** links.
+It checks the complete ancestry against the scan, including directories
+above each tree, birth evidence, conflicts and recorded Linux mount IDs.
+It opens only scanned regular metadata leaves, rechecks each descriptor
+before and after the bounded read and rebinds the path afterwards.
+The measured main file or desktop target gets a metadata check, never a
+content read. The reader checks the record again before joining it to the
+target. Missing or inconsistent evidence leaves a gap. These checks
+describe a sequence of observations. They confer no authority and cannot
+guarantee that a path will stay unchanged.
+
+| Bound per comparison | On reaching the bound |
+|---|---|
+| 65,536 direct source entries, 2,048 candidate records | Stop collecting candidates and report the limit in Coverage. |
+| 1 MiB per record, 16 MiB across attempted reads, 262,144 path components across verified walks | Reject an oversized record. Stop discovery if a shared budget runs out. Each walk also respects the platform path limit and 512 directory steps. |
+| XML with up to 16,384 nodes and 32 nested values, desktop entries with up to 8,192 lines of at most 16 KiB | Reject unsupported structure, duplicate keys and ambiguous declarations. Keep only needed fields. |
+
+The job prepares escaped text and both allocated-size orders. The driver
+publishes one event containing the scan and its index. Installation
+requires the active generation, matching locations and [scan identity](#scan-identity).
+Cancellation discards the pending comparison. Replacement and removal
+projection invalidate it and any temporary Explorer return position.
+The state machine wraps only the active panel and pages through sources.
+Rendering reads prepared rows without queries, I/O or sorting.
 
 ### Classification (`classify`)
 
@@ -1418,6 +1473,7 @@ configuration or runtime dependencies.
 | Important writes | [macOS Core Foundation](release-build.md#evidence) public C API | Direct access to the documented capacity estimate with no shell, Objective-C bridge crate or new Cargo dependency |
 | Probe supervision | `rustix` `event` feature (`poll`) and `process` (`waitid(WNOWAIT)`, `kill_process_group`) | one thread multiplexes pipe, deadline and cancellation; no reader thread, no async runtime |
 | CLI | `clap` (derive) | usage errors exit 2 |
+| XML property lists | `roxmltree` 0.21, default features off | A bounded, borrowed tree preserves element order and duplicate keys for validation. It adds one crate and reuses `memchr`. Only the conventional Apple public plist declaration is stripped as text. DTD processing and external entity resolution stay disabled. |
 | JSON | `serde`, `serde_json` | output byte-compatible with Go's encoder (U+2028/2029 escaped), streamed through a custom formatter |
 | Signals | `signal-hook` 0.3.18, macOS and Linux, default features off, `iterator` explicit | Reuses Crossterm's existing version and features for safe delivery on one thread. This removes the Apple dispatch backend and its [notice gap](release-build.md#why-the-dispatch-backend-was-removed). The explorer's resize watch uses its `flag` module, which needs no feature. |
 | Terminal UI | `ratatui` 0.30 (`default-features = false`, `crossterm` backend) with the `crossterm` it re-exports (no second copy) | immediate-mode rendering with diffing and `TestBackend` for golden tests; no async runtime. Alternatives: `cursive` (retained widgets, own event loop and callbacks — harder to drive from scanner channels and to test), raw `crossterm` (re-implements layout, diffing, width handling). Crossterm uses the same `signal-hook` for SIGWINCH only |

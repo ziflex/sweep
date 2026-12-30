@@ -39,14 +39,30 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, chooser: &Chooser) {
             lines.push(note(chooser, t));
             vec![hint("↑↓/jk move"), hint("Enter preview"), hint("Esc back")]
         }
-        Page::Directory => {
+        Page::Directory | Page::Location { .. } => {
             let path = text::display(chooser.input.as_bytes());
             let tail = text::fit_left(&path, w - 4);
+
+            let title = match &chooser.page {
+                Page::Location { files: true, .. } => " Files · directory of application files",
+                Page::Location { locations, .. }
+                    if locations.platform == crate::platform::Platform::Linux =>
+                {
+                    " Desktop · add lower priority directory"
+                }
+                Page::Location { .. } => " Bundles · add application directory",
+                _ => " Directory · absolute path, ~ or ~/…",
+            };
+
             lines.extend([
                 Line::default(),
-                Line::styled(" Directory · absolute path, ~ or ~/…", t.plain()),
+                Line::styled(title, t.plain()),
                 Line::styled(format!(" › {tail}▏"), t.accent()),
-                Line::default(),
+                if chooser.page == Page::Directory {
+                    Line::default()
+                } else {
+                    Line::styled(" Absolute path, ~ or ~/…", t.dim())
+                },
                 Line::styled(" Final symlinks are not followed.", t.dim()),
                 Line::default(),
                 note(chooser, t),
@@ -71,13 +87,27 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, chooser: &Chooser) {
             };
 
             let title = proposal.title();
+            let applications = proposal.locations();
+
+            if let Some(locations) = applications {
+                let label = if locations.platform == crate::platform::Platform::Linux {
+                    " Desktop in order · f add file location"
+                } else {
+                    " Direct .app folders · XML plists only"
+                };
+
+                lines[1] = Line::styled(label, t.plain());
+            }
+
             lines.push(Line::styled(
                 format!(" {heading} · {title}"),
                 if *revised { t.warn() } else { t.accent() },
             ));
             let page = Chooser::height(app.size);
 
-            if rows.is_empty() {
+            if rows.is_empty() && applications.is_some() {
+                lines.push(Line::styled(" a adds a source directory", t.dim()));
+            } else if rows.is_empty() {
                 lines.push(Line::styled(" Resolve locations before scanning.", t.dim()));
             } else {
                 for row in rows.iter().skip(*top).take(page) {
@@ -113,7 +143,13 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, chooser: &Chooser) {
                 },
             ));
 
-            let action = if rows.is_empty() { "Resolve" } else { "Scan" };
+            let action = if applications.is_some_and(|l| !l.can_scan()) {
+                "Unavailable"
+            } else if rows.is_empty() {
+                "Resolve"
+            } else {
+                "Scan"
+            };
 
             let button = |label: &str, focused| {
                 if focused {
@@ -132,7 +168,37 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, chooser: &Chooser) {
             ]));
 
             let remaining = rows.len().saturating_sub(*top + page);
-            if rows.len() > page {
+            if let Some(locations) = applications {
+                let status = if let Some(note) = &chooser.note {
+                    format!(" {note}")
+                } else if locations.truncated {
+                    " Too many or invalid paths · x reset".into()
+                } else if locations.sources == 0 {
+                    " Add a source with a before scanning".into()
+                } else if rows.len() > page {
+                    format!(" ↑↓ {top} above · {remaining} below · Enter confirm")
+                } else if locations.platform == crate::platform::Platform::Linux
+                    && locations.sources == locations.paths.len()
+                {
+                    " No files chosen · sizes unknown".into()
+                } else {
+                    " Enter confirm · direct children only".into()
+                };
+
+                lines.push(Line::styled(status, t.dim()));
+                let mut keys = vec![hint("a add source").compact("a add")];
+
+                if locations.platform == crate::platform::Platform::Linux {
+                    keys.push(hint("f add files").compact("f files"));
+                }
+
+                keys.extend([
+                    hint("- remove last").compact("- last"),
+                    hint("x reset"),
+                    hint("Esc back").compact("Esc"),
+                ]);
+                keys
+            } else if rows.len() > page {
                 let status = format!(" {top} above · {remaining} below");
                 lines.push(Line::styled(status, t.dim()));
                 vec![footer::scroll(), hint("Enter confirm"), hint("Esc back")]

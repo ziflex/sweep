@@ -95,6 +95,9 @@ impl ScanOptions {
 pub enum ScanError {
     #[error("no roots to scan")]
     NoRoots,
+    /// A previewed scan resolved a different location. No traversal began.
+    #[error("scan locations changed during resolution")]
+    LocationsChanged(Vec<PathBuf>),
     #[error(transparent)]
     Capacity(#[from] crate::storage::CapacityError),
     #[error("worker pool is shut down")]

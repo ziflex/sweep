@@ -48,6 +48,17 @@ pub(crate) trait Namespace {
     /// Metadata of `name` in `dir` without following a final link;
     /// `Ok(None)` when it does not exist.
     fn stat_at(&self, dir: &Self::Dir, name: &OsStr) -> Result<Option<Meta>, Error>;
+    /// Application records also bind to scan-time mount IDs on platforms
+    /// that provide them. An empty name refers to the descriptor itself.
+    fn check_mount(
+        &self,
+        _dir: &Self::Dir,
+        _name: &OsStr,
+        _expected: Option<u64>,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// The destination of the link `name` in `dir`, at most
     /// [`Namespace::PATH_LIMIT`] bytes (a destination of that length may be
     /// truncated and is refused by the walk).
