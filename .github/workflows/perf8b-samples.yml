@@ -1,0 +1,48 @@
+name: PERF.8b rescan time and footprint
+on:
+  push:
+    branches: [research/perf8b-samples]
+permissions:
+  contents: read
+jobs:
+  measure:
+    name: Apple silicon (${{ matrix.tree }})
+    runs-on: macos-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        tree: [large, long]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Record host and build stock
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          sysctl -n machdep.cpu.brand_string
+          sysctl -n hw.ncpu
+          sysctl -n hw.memsize
+          rustc --version
+          cargo build --locked --release
+          cp target/release/sweep target/release/stock
+          python3 -m venv "$RUNNER_TEMP/perf8b"
+          "$RUNNER_TEMP/perf8b/bin/python" -m pip install pyte==0.8.2 wcwidth==0.9.6
+      - name: Build the disposable reuse prototype
+        run: |
+          git apply --check docs/research/perf8b/reuse.patch
+          git apply docs/research/perf8b/reuse.patch
+          cargo build --locked --release
+          cp target/release/sweep target/release/reuse
+          shasum -a 256 target/release/stock target/release/reuse
+          ! cmp -s target/release/stock target/release/reuse
+      - name: Balanced rescan trials
+        run: "$RUNNER_TEMP/perf8b/bin/python -B docs/research/perf8b/run.py ${{ matrix.tree }}"
+      - name: Verify reader lifetime and rescan behavior
+        if: success() || failure()
+        run: |
+          cargo fmt --all --check
+          cargo test --locked --lib perf8b
+          cargo test --locked --test scanner --test tui
