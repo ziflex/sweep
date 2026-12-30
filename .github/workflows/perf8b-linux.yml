@@ -1,0 +1,45 @@
+name: PERF.8b Linux replication
+on:
+  push:
+    branches: [research/perf8b-linux-verify]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Record Linux host and build stock
+        run: |
+          uname -srm
+          getconf GNU_LIBC_VERSION
+          findmnt -no FSTYPE -T .
+          lscpu | grep -E '^(Vendor ID|Model name|CPU\(s\)):'
+          rustc --version
+          cargo build --locked --release
+          cp target/release/sweep target/release/stock
+          python3 -m venv "$RUNNER_TEMP/perf8b"
+          "$RUNNER_TEMP/perf8b/bin/python" -m pip install pyte==0.8.2 wcwidth==0.9.6
+      - name: Build the disposable reuse prototype
+        run: |
+          git apply --check docs/research/perf8b/reuse.patch
+          git apply docs/research/perf8b/reuse.patch
+          cargo build --locked --release
+          cp target/release/sweep target/release/reuse
+          sha256sum target/release/stock target/release/reuse
+          if cmp -s target/release/stock target/release/reuse; then exit 1; fi
+      - name: Long names
+        run: "$RUNNER_TEMP/perf8b/bin/python -B docs/research/perf8b/run.py long"
+      - name: Large tree
+        if: success() || failure()
+        run: "$RUNNER_TEMP/perf8b/bin/python -B docs/research/perf8b/run.py large"
+      - name: Verify the applied prototype including native socket fixtures
+        if: success() || failure()
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          cargo fmt --all --check
+          cargo test --locked --all-targets --no-fail-fast
