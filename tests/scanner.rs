@@ -993,6 +993,24 @@ fn root_symlink_is_not_followed() {
 }
 
 #[test]
+fn ordinary_interactive_scans_keep_requested_aliases_without_a_preview() {
+    for workers in [1, 4] {
+        let fs = MemFs::new();
+        fs.file("/data/sub/item", 1, 4096)
+            .symlink("/alias", "/data");
+        let engine = Arc::new(Engine::new(fs, workers));
+        let result = engine
+            .spawn_scan(opts(&["/alias/sub", "/data/sub", "/data"]))
+            .join()
+            .unwrap();
+        assert_eq!(result.roots()[0].requested, PathBuf::from("/alias/sub"));
+        assert_eq!(result.roots()[0].node, result.roots()[1].node);
+        assert_eq!(result.totals().allocated, 4096);
+        assert_eq!(engine.provider().opened().len(), 2);
+    }
+}
+
+#[test]
 fn root_with_symlinked_parent_is_resolved() {
     let fs = MemFs::new();
     fs.file("/data/sub/f", 1, 4096);

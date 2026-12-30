@@ -1,3 +1,9 @@
+A application-records Parse bounded XML dictionaries and desktop groups, reject ambiguous or unsafe path fields, and preserve root roles through editing without any filesystem access.
+applications::tests::only_top_level_typed_xml_fields_can_bind_a_main_file
+applications::tests::plist_rejects_resource_declarations_custom_entities_and_deep_input
+applications::tests::desktop_group_order_boolean_keys_and_literal_arguments_are_conservative
+applications::tests::proposals_never_resolve_relative_locations_against_the_project
+
 A representation Sentinel labels, marker uniqueness and enum round trips protect compact representations.
 classify::index::tests::label_none_is_not_a_rule
 classify::model::tests::markers_have_distinct_names
@@ -403,6 +409,7 @@ execute::tests::a_nested_root_cannot_borrow_fifo_evidence_across_replacement
 execute::tests::a_replaced_fifo_root_cannot_clear_its_surviving_link
 execute::tests::an_excluded_fifo_name_still_requires_a_link
 execute::tests::failed_root_observation_only_blocks_its_surviving_pipe
+scanner::coordinator::tests::changed_preview_stops_before_the_first_listing
 scanner::coordinator::tests::roots_record_which_ancestors_reported_the_epoch
 
 A glob Exercise path and name matching across invalid UTF-8, classes and malformed patterns.
@@ -745,10 +752,15 @@ tui::sweep::tests::events::progress_of_a_superseded_review_is_dropped
 tui::sweep::tests::events::scope_confirmation_cannot_reuse_a_manual_preview
 tui::sweep::tests::events::scope_input_must_follow_the_first_matching_frame
 
+native application-driver The gated reader, real engine clock and driver thread exercise arena lifetime across cancellation in native and ASan runs.
+tui::driver::tests::a_cancelled_metadata_job_cannot_retain_the_scan
+
 native interactive-sweep Real scanner clock, TestBackend goldens and gated session workers require native runtime and ASan.
 tui::sweep::tests::a_delivered_resize_allows_a_fresh_choice
 tui::sweep::tests::a_waiting_resize_resets_the_choice_before_a_key_confirms_it
 tui::sweep::tests::refresh::age_edits_use_no_provider_reads_and_survive_mandatory_refresh
+tui::sweep::tests::refresh::applications::inspection_never_requests_removal_and_projection_drops_visits
+tui::sweep::tests::refresh::applications::mandatory_refresh_accepts_the_missing_last_application_location
 tui::sweep::tests::refresh::boundaries::aliased_file_removal_preserves_other_excluded_links
 tui::sweep::tests::refresh::boundaries::details_cannot_enter_review_from_the_provisional_frame
 tui::sweep::tests::refresh::boundaries::excluded_mark_cannot_expand_to_a_measured_tree

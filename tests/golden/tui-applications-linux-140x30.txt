@@ -1,0 +1,30 @@
+ Applications  read-only Allocated ↓
+ 2 measured · 1 unknown · selected locations only · c shows gaps
+›       8.2 KB  file size  Beacon                               /opt/files/Beacon
+        4.1 KB  file size  Atlas · 2 refs                       /opt/files/Atlas.AppImage
+  Installation size unknown  Other                                /system/applications/outside.desktop
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 1/3  File size only · Installation size unknown
+ ↑↓ move · i Details · Enter reveal · S reverse · c coverage · r rescan · ? help · Esc back

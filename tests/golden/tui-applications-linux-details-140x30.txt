@@ -1,0 +1,30 @@
+ Applications · Details  read-only
+ 2 measured · 1 unknown · selected locations only · c shows gaps
+        8.2 KB  file size  Beacon          /opt/files/Beacon          │ Path · /opt/files/Atlas.AppImage
+›       4.1 KB  file size  Atlas · 2 refs  /opt/files/Atlas.AppImage  │ Measured file size · 4096 B allocated
+  Installation size unknown  Other           …ications/outside.desktop│ Logical · 1000000 B
+                                                                      │ Traversal complete for this path
+                                                                      │ File size only · Installation size unknown
+                                                                      │ Installation method unknown
+                                                                      │ 2 source records
+                                                                      │ Allocation counts per path. Sharing, clones and snapshots can
+                                                                      │ change what would be freed.
+                                                                      │ c shows all selected locations and coverage gaps.
+                                                                      │
+                                                                      │ Source 1 · /user/applications/atlas.desktop
+                                                                      │ Desktop ID · atlas.desktop
+                                                                      │ First in selected desktop order
+                                                                      │ [Desktop Entry] · Type=Application
+                                                                      │ Name · Atlas
+                                                                      │ Exec · /opt/files/Atlas.AppImage
+                                                                      │
+                                                                      │ Source 2 · /system/applications/other.desktop
+                                                                      │ Desktop ID · other.desktop
+                                                                      │ First in selected desktop order
+                                                                      │ [Desktop Entry] · Type=Application
+                                                                      │ Name · Atlas
+                                                                      │ Exec · /opt/files/Atlas.AppImage
+
+
+ 0 above · 0 below
+ ↑↓ scroll · Enter reveal · [ ] sources · ? help · Esc back

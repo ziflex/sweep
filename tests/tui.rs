@@ -22,6 +22,8 @@ use sweep::tui::{Config, DriverEnv, Harness, Msg, ScanRequest, Scope, View, loca
 
 const WAIT: Duration = Duration::from_secs(10);
 
+#[path = "support/applications.rs"]
+mod applications;
 #[path = "support/capacity.rs"]
 mod capacity;
 #[path = "support/diagnostics.rs"]

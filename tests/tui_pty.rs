@@ -26,6 +26,9 @@ use sweep::tui::{Session, Theme};
 
 include!("support/pty.rs");
 
+#[path = "support/application_pty.rs"]
+mod applications;
+
 /// A home directory with a cache and a project.
 fn home() -> (tempfile::TempDir, PathBuf) {
     let d = tempfile::tempdir().unwrap();

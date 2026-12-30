@@ -135,6 +135,7 @@ report examples.
 | `s` or `S` | Change the sort field or reverse the order. |
 | `i` / `I` | Inspect the highlighted entry / focus Details to scroll. |
 | `O` | [Change scan scope](docs/tui.md#change-scan-scope) and preview the new locations. |
+| `O` → **Applications…** | [Compare copies](docs/tui.md#compare-applications) by allocated size. Use `i` for evidence and Enter to reveal a path. |
 | `r` | Rescan the same locations. |
 
 See the [full keyboard reference](docs/tui.md#keymap).
@@ -396,6 +397,13 @@ Sweep **0.1.0** offers Cargo builds and release archives for Apple silicon Macs 
 offer the explorer, reports and Cargo Review. Manual deletion has
 [additional filesystem requirements](#optional-permanent-deletion).
 Windows is unsupported.
+
+The [Applications browser](docs/tui.md#compare-applications) in the source
+tree is opt-in and read-only. On macOS it checks bundles with XML property
+lists. On Linux it can measure a single file named by a desktop entry.
+Binary plists and AppImage format detection need separately verified byte
+readers. Establishing a whole Linux installation would also require evidence
+of its members. Sweep makes no ownership or uninstall claims.
 
 <details>
 <summary>Tested platforms, proposed v1.0 targets and Linux limitations</summary>

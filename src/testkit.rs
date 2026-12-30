@@ -72,6 +72,8 @@ impl GateHandle {
 /// Counters observed by tests.
 #[derive(Debug, Default)]
 pub struct MemStats {
+    /// Directory and file observations by the injected application namespace.
+    pub application_lookups: AtomicUsize,
     /// Every provider entry point, including non-directory reads.
     #[cfg(test)]
     pub(crate) reads: AtomicUsize,
@@ -138,6 +140,21 @@ impl MemFs {
             opened: Mutex::default(),
             stats: Arc::default(),
         }
+    }
+
+    /// The regular-file contents are supplied separately so tests can
+    /// synchronize a replacement between the scan and a descriptor read.
+    pub fn application_reader(
+        self: &Arc<Self>,
+        read: impl Fn(&Path, &dyn Fn() -> bool) -> Result<String, crate::targets::ConfigError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> crate::applications::Reader {
+        crate::applications::Reader::new(ApplicationNamespace {
+            fs: self.clone(),
+            read,
+        })
     }
 
     /// Name lookup ignores ASCII case (like default APFS).
@@ -1005,5 +1022,86 @@ impl Provider for MemFs {
             fail_after,
             stats: self.stats.clone(),
         })
+    }
+}
+
+struct ApplicationNamespace<F> {
+    fs: Arc<MemFs>,
+    read: F,
+}
+
+impl<F> crate::targets::walk::Namespace for ApplicationNamespace<F>
+where
+    F: Fn(&Path, &dyn Fn() -> bool) -> Result<String, crate::targets::ConfigError>,
+{
+    type Dir = (usize, PathBuf);
+    const PATH_LIMIT: usize = 4096;
+
+    fn open_dir(&self, path: &Path) -> Result<Self::Dir, rustix::io::Errno> {
+        self.fs
+            .stats
+            .application_lookups
+            .fetch_add(1, Ordering::SeqCst);
+        let nodes = self.fs.nodes();
+        let (id, _) = self
+            .fs
+            .walk(&nodes, bytes(path), false, SysOp::Open)
+            .map_err(|e| rustix::io::Errno::from_raw_os_error(e.errno))?;
+
+        if nodes[id].meta.kind != Kind::Dir {
+            return Err(rustix::io::Errno::NOTDIR);
+        }
+
+        Ok((id, path.to_owned()))
+    }
+
+    fn stat_dir(&self, dir: &Self::Dir) -> Result<Meta, crate::targets::ConfigError> {
+        Ok(self.fs.nodes()[dir.0].meta)
+    }
+
+    fn stat_at(
+        &self,
+        dir: &Self::Dir,
+        name: &std::ffi::OsStr,
+    ) -> Result<Option<Meta>, crate::targets::ConfigError> {
+        self.fs
+            .stats
+            .application_lookups
+            .fetch_add(1, Ordering::SeqCst);
+        let nodes = self.fs.nodes();
+        Ok(nodes[dir.0]
+            .children
+            .get(name.as_bytes())
+            .map(|&id| nodes[id].meta))
+    }
+
+    fn read_link(&self, _: &Self::Dir, _: &std::ffi::OsStr) -> Result<Vec<u8>, rustix::io::Errno> {
+        panic!("application reads never resolve links")
+    }
+
+    fn read_file(
+        &self,
+        dir: Self::Dir,
+        name: &std::ffi::OsStr,
+        expected: &Meta,
+        _: &mut dyn FnMut(crate::targets::file::Stage),
+        stop: &dyn Fn() -> bool,
+    ) -> Result<String, crate::targets::ConfigError> {
+        use crate::targets::{ConfigError, walk};
+
+        let check = || {
+            let meta = self.stat_at(&dir, name)?.ok_or(ConfigError::Changed)?;
+
+            if walk::stamp(meta)? != *expected {
+                return Err(ConfigError::Changed);
+            }
+
+            Ok(())
+        };
+
+        check()?;
+        let text = (self.read)(&dir.1.join(name), stop)?;
+        check()?;
+        Ok(text)
     }
 }

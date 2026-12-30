@@ -407,8 +407,8 @@ every `linked` crate must have been compiled.
 
 | Package | Inventory | Linked | Build-time | Open |
 |---|---:|---:|---:|---:|
-| Apple silicon | 78 | 54 | 24 | 0 |
-| Linux, both architectures | 79 | 55 | 24 | 0 |
+| Apple silicon | 79 | 55 | 24 | 0 |
+| Linux, both architectures | 80 | 56 | 24 | 0 |
 
 The one difference is `linux-raw-sys 0.12.1`, which rustix links on Linux.
 

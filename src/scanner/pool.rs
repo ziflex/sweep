@@ -179,18 +179,29 @@ impl<P: Provider> Engine<P> {
         cancel: &CancelToken,
         progress: Option<&mut dyn FnMut(&Progress)>,
     ) -> Result<ScanResult, ScanError> {
+        self.scan_with_preview(opts, cancel, progress, false)
+    }
+
+    fn scan_with_preview(
+        &self,
+        opts: &ScanOptions,
+        cancel: &CancelToken,
+        progress: Option<&mut dyn FnMut(&Progress)>,
+        previewed: bool,
+    ) -> Result<ScanResult, ScanError> {
         if opts.roots.is_empty() {
             return Err(ScanError::NoRoots);
         }
 
-        Coordinator::new(
+        let mut coordinator = Coordinator::new(
             opts,
             cancel.clone(),
             self.workers,
             &self.jobs,
             P::POLL_LISTINGS,
-        )
-        .run(progress)
+        );
+        coordinator.previewed = previewed;
+        coordinator.run(progress)
     }
 
     /// Runs `f` on the engine's fixed pool and waits for its result, or
@@ -298,6 +309,14 @@ impl<P: Provider> Engine<P> {
 
     /// Runs a scan on a new thread (for interactive front ends).
     pub fn spawn_scan(self: &Arc<Self>, opts: ScanOptions) -> ScanHandle {
+        self.spawn_with_preview(opts, false)
+    }
+
+    pub(crate) fn spawn_with_preview(
+        self: &Arc<Self>,
+        opts: ScanOptions,
+        previewed: bool,
+    ) -> ScanHandle {
         let cancel = CancelToken::new();
         let (ptx, prx) = bounded::<Progress>(1);
         // The scan thread keeps a receiver too, so that a snapshot the front
@@ -318,7 +337,8 @@ impl<P: Provider> Engine<P> {
                     }
                 }
             };
-            let r = engine.scan(&opts, &token, Some(&mut cb));
+
+            let r = engine.scan_with_preview(&opts, &token, Some(&mut cb), previewed);
             // Disconnect only after the result exists (the `done` snapshot
             // was the last one sent).
             drop(ptx);

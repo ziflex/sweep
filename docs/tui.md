@@ -275,7 +275,8 @@ opened directly in a directory. Leave Review or any open dialog first.
 For example, start with `sweep explore project-a project-b`. Choose
 **Home**, then **Default targets**, then **Previous paths** to scan
 both projects again. Each change uses the same session settings, including
-exclusions, filesystem boundaries, worker count and opt-in probes.
+exclusions, filesystem boundaries and worker count. The Applications
+scope never runs probes. The other scopes keep the session's probe setting.
 
 1. Move with **↑**/**↓** or **k**/**j** and press **Enter**. **Directory…**
    accepts an absolute path anywhere on the machine, `~` or `~/folder`.
@@ -317,6 +318,112 @@ saves it. Moving between Home and Default targets keeps the saved list.
 **r** and **R** still [revalidate ordinary marks](#selection-contract).
 After manual Sweep, finish the required refresh before changing scope.
 If it stops or fails, press **r** to retry.
+
+### Compare applications
+
+Press **O**, choose **Applications…** and check every directory and role.
+Choosing and editing locations is passive. **x** clears the proposal,
+**-** (the minus key) removes the last directory and **a** adds a source.
+Type an absolute directory or a path under `~/` and press **Enter**.
+Use **↑**/**↓** to read a long proposal.
+
+* On macOS the suggestions are `/Applications` and `~/Applications` when
+  Home is available. Add another **Bundles** directory to compare copies.
+  System applications under `/System/Applications` require an explicit choice.
+* On Linux each **Desktop** directory holds launch descriptions. Sweep
+  suggests the `applications` subdirectories under the user and system
+  [XDG data locations](https://specifications.freedesktop.org/basedir/latest/),
+  in priority order. **f** adds a **Files** directory. For example, add
+  `~/bin` to measure files directly inside it. With no Files locations,
+  launcher targets stay unresolved. Sweep never adds locations from a launcher.
+
+Choose **Scan** with **→** and press **Enter**. Cancel has focus if you have
+marks or Review selections. If the suggested directories or resolved paths
+change, check the revised preview and confirm again. A successful change
+clears both selections and opens the list. A failed or cancelled switch
+keeps the prior scan. A readable, empty directory counts as a result.
+If no selected directory is readable on an ordinary rescan, the previous
+list stays available. A required refresh after removal can instead report
+that all selected locations are missing.
+
+The list compares direct children of these directories. Ordinary scanning
+still measures the full trees. **S** reverses allocated size within each
+group. Ties keep native path order. A measured **0 B** is a number,
+**≥** marks a lower bound, and unknown sizes stay last. Hard links count
+[per path](accounting.md#selection-accounting-explorer). Duplicate roots
+and multiple references to the same entry contribute one measurement.
+Adding rows cannot predict space freed. Sweep leaves external caches
+and profiles out of this comparison.
+
+| Key | In Applications |
+|---|---|
+| **i** | Read the full path, measurement, source records, declarations and gaps. Scroll with the arrows. **[** and **]** page through groups of eight sources. |
+| **Enter** | Reveal the measured entry in Explorer, temporarily clearing filters. On an unresolved row, open the explanation. |
+| **Esc** | Return from the visit to the same row, close a panel or leave the list. **A** reopens it within this scope without rescanning. |
+| **c** | Inspect all locations, unread and skipped counts and discovery limits. |
+| **r** | Rescan the same locations. **Ctrl+C** keeps the previous comparison. |
+| **?** | Open local Help. The ordinary views retain **1** through **7**. |
+
+**Space** and **W** do nothing in this browser, including Details.
+When you enter ordinary Explorer its normal controls apply. A removal
+invalidates the list until the [required refresh](#manual-sweep) succeeds.
+
+#### macOS example
+
+In the [wide Details frame](../tests/golden/tui-applications-macos-140x30.txt)
+both copies declare Atlas and `org.example.Atlas`. The renamed copy uses
+more allocated space despite having fewer logical bytes.
+
+```text
+› 33.0 KB  bundle  Atlas  /home/u/Applications/Renamed.app
+   8.7 KB  bundle  Atlas  /Applications/Atlas.app
+```
+
+Each verified [bundle](https://developer.apple.com/library/archive/documentation/CoreFoundation/Conceptual/CFBundles/BundleTypes/BundleTypes.html)
+is one measured `.app` tree including embedded helpers. Its
+`Contents/Info.plist` must be a supported UTF-8 XML dictionary declaring
+`CFBundlePackageType` as `APPL`, a usable `CFBundleIdentifier` and a
+single-component `CFBundleExecutable` naming a scanned regular file in
+`Contents/MacOS`. A missing main file, binary plist or invalid declaration
+leaves an observed **folder** with its own reason, after the verified
+bundles. A folder can have complete traversal and incomplete metadata.
+
+#### Linux example
+
+The [40×10 list](../tests/golden/tui-applications-linux-40x10.txt) and
+[wide Details frame](../tests/golden/tui-applications-linux-details-140x30.txt)
+show two different desktop IDs naming one Atlas file. The third target
+lies outside the selected Files locations.
+
+```text
+› 8.2 KB  file size  Beacon          /opt/files/Beacon
+  4.1 KB  file size  Atlas · 2 refs  /opt/files/Atlas.AppImage
+  Installation size unknown  Other   /system/applications/outside.desktop
+```
+
+Sweep reads the main `[Desktop Entry]` group of direct `.desktop` files.
+Only `Type=Application` with a single literal absolute
+[`Exec` path](https://specifications.freedesktop.org/desktop-entry/latest/exec-variables.html)
+can identify a measured regular file. Arguments, quoting, field codes,
+bare commands, D-Bus activation and missing or excluded files leave a gap.
+Sweep never searches `PATH` or runs `Exec` or `TryExec`. A file's size
+cannot establish installation size or method. A suffix cannot verify
+AppImage format. The launcher itself never supplies a payload size.
+
+For matching [desktop IDs](https://specifications.freedesktop.org/desktop-entry/latest/file-naming.html)
+in these directories, the first has priority. A stale record never promotes
+a later one. A **Shadowed** declaration can still identify a separate file.
+When several records name one file, the list prefers an active declaration
+for its label and Details keeps every record in source order.
+An inaccessible earlier source can leave precedence uncertain.
+Nested launchers stay outside the list. When a directory in the same or an
+earlier source could supply the same ID (`org/atlas.desktop` and
+`org-atlas.desktop`), Sweep flags the uncertainty without reading it.
+[`Hidden=true`](https://specifications.freedesktop.org/desktop-entry/latest/recognized-keys.html)
+masks lower entries. `NoDisplay` concerns menus. Details applies
+`OnlyShowIn` and `NotShowIn` in `XDG_CURRENT_DESKTOP` order.
+Names and IDs are declarations from the
+listed record. See the [read and discovery limits](architecture.md#application-records).
 
 ### Largest files and Selection
 
@@ -542,6 +649,7 @@ unavailable and never starts preparation.
 | ← h Backspace | parent directory (from a top-level location: overview) |
 | `[` `]` | previous / next requested location |
 | `e` while browsing | open [scan Diagnostics](#scan-diagnostics) |
+| `O` → Applications… · `A` | choose [application locations](#compare-applications) · reopen the list in that scope |
 | In Diagnostics | `d` target fallbacks · `f` choose a root · Enter list or reveal · `i` full record · Esc back |
 | Tab Shift+Tab · `1`–`7` | views: overview, explorer, largest files, selection, search, artifacts, review |
 | `m` | measure: allocated → logical → unique |
@@ -1035,6 +1143,10 @@ tick (250 ms, only while a scan runs) ────────┘
   An undersized screen keeps its exit keys available.
 * **Latest-wins progress.** The driver forwards only the newest snapshot; a
   slow frame never builds a backlog.
+* **Applications.** Only this scope requests [application records](architecture.md#application-records).
+  Its scan and prepared rows arrive together. A cancelled lookup leaves
+  the installed list intact. Replacing the scan drops its rows and any
+  temporary return position.
 * **Cancellation** goes through `ScanHandle::cancel`; the scanner contract
   (prompt return, blocked reads abandoned, pessimistic `not_scanned`) makes
   the partial result browsable within milliseconds

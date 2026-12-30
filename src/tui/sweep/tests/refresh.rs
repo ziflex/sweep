@@ -6,6 +6,7 @@ use crate::scanner::ScanOptions;
 use crate::testkit::GateHandle;
 use crate::tui::{Component, View, driver::DriverEvent, query, reconcile::Reason};
 
+mod applications;
 mod boundaries;
 mod diagnostics;
 

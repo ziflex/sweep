@@ -1,6 +1,6 @@
-//! Only the resolver can request these reads. Namespace inspection never
-//! uses this path walker. The walk itself is shared with Linux
-//! (`targets::walk`); this module supplies Darwin's metadata calls.
+//! Darwin metadata calls for the configuration walker and the stricter
+//! scan-bound application reader. Only the resolver follows configuration
+//! links. Ordinary traversal never reads file contents.
 use super::meta_from_stat;
 use crate::{
     platform::{Kind, Meta},
@@ -18,7 +18,7 @@ use rustix::{
 use std::{ffi::OsStr, path::Path};
 
 /// Darwin's metadata calls for the configuration walk.
-struct Native;
+pub(crate) struct Native;
 
 impl Namespace for Native {
     type Dir = OwnedFd;

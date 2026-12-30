@@ -119,6 +119,10 @@ Discovery reads configuration files through one portable walk,
 `platform/linux/config.rs` (discovery), and the same bounded reader in
 `targets/file.rs` as `targets::read_config`.
 
+The separate [application browser](architecture.md#application-records)
+uses these descriptor operations for explicitly selected locations. It
+requires scan-bound paths and refuses all links. It never runs probes.
+
 1. Bind the absolute path component by component. Open directory prefixes
    without following any link (macOS: `O_DIRECTORY | O_NOFOLLOW_ANY`;
    Linux: `openat2` with `O_PATH` and `RESOLVE_NO_SYMLINKS`, which never

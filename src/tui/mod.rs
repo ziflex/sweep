@@ -17,6 +17,7 @@
 //! workers. Only manual Sweep can authorize a permanent deletion.
 
 pub mod app;
+mod applications;
 mod diagnostics;
 pub mod driver;
 mod filter;
@@ -37,6 +38,7 @@ pub mod terminal;
 pub mod text;
 mod tree_time;
 pub mod views;
+mod visit;
 pub use views::Theme;
 
 pub use app::{App, Component, Config, EXIT_INTERRUPTED, Msg, View};
@@ -158,6 +160,11 @@ impl Runtime {
         self.inspect = inspect;
     }
 
+    #[doc(hidden)]
+    pub fn set_application_reader(&mut self, reader: driver::ApplicationReader) {
+        self.driver.applications = Some(reader);
+    }
+
     /// Sets the screen size and starts the first scan.
     pub fn begin(&mut self, w: u16, h: u16) {
         let now = Instant::now();
@@ -227,6 +234,10 @@ impl Runtime {
                 return;
             }
             match e {
+                Effect::PreviewApplications => self.app.update(
+                    Msg::ApplicationLocations(self.driver.application_locations()),
+                    Instant::now(),
+                ),
                 Effect::Start {
                     generation,
                     request,
@@ -446,6 +457,26 @@ pub fn run<P: Provider>(
             let broom = inline_broom::Image::detect(cfg.theme, &env.getenv);
             let mut rt = Runtime::new(engine, cfg, env, Instant::now())?;
             rt.broom = broom;
+
+            // Only a scan from the corresponding native provider may supply
+            // identities to the host's record reader.
+            #[cfg(target_os = "macos")]
+            if std::any::TypeId::of::<P>()
+                == std::any::TypeId::of::<crate::platform::darwin::Darwin>()
+            {
+                rt.set_application_reader(driver::ApplicationReader::new(
+                    crate::platform::darwin::config::Native,
+                ));
+            }
+
+            #[cfg(target_os = "linux")]
+            if std::any::TypeId::of::<P>()
+                == std::any::TypeId::of::<crate::platform::linux::Linux>()
+            {
+                rt.set_application_reader(driver::ApplicationReader::new(
+                    crate::platform::linux::config::Native::<true>,
+                ));
+            }
 
             if live {
                 rt.set_inspector(live::Inspect(Arc::new(live::native)));

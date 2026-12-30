@@ -3,7 +3,8 @@
 //!
 //! A generation is: target discovery (on the engine's
 //! pool via [`Engine::run_blocking`]) → [`Engine::spawn_scan`] (the scanner's
-//! own [`crate::scanner::ScanHandle`]) → basic volume lookups (pool again)
+//! own [`crate::scanner::ScanHandle`]) → optional application comparison
+//! (driver, bounded record I/O on the pool) → basic volume lookups (pool again)
 //! → optional estimates (one serial reader off the scanner pool). Every
 //! event carries its generation number; the application ignores events of a
 //! generation it has replaced, so a late result can never overwrite a newer
@@ -16,9 +17,11 @@
 //! bounded(1) latest-wins (a slow UI sees the newest snapshot, never a
 //! backlog).
 
+use super::applications::Index;
+pub use crate::applications::{Locations, Reader as ApplicationReader};
 use crate::capacity::Estimates;
 use crate::classify::RegistryContext;
-use crate::platform::{ErrClass, FsError, ImportantCapacity, Kind, Provider, Volume};
+use crate::platform::{ErrClass, FsError, ImportantCapacity, Kind, Platform, Provider, Volume};
 use crate::report::RootLabel;
 use crate::scanner::{CancelToken, Engine, Exclude, Progress, ScanError, ScanOptions};
 use crate::storage::{DarwinTemp, ScanResult, State};
@@ -40,6 +43,12 @@ pub type VolumeOf = Arc<dyn Fn(&Path) -> Result<Volume, FsError> + Send + Sync>;
 /// provider has no account reader.
 pub(super) type ReadTemp = Arc<dyn Fn(&CancelToken) -> Option<DarwinTemp> + Send + Sync>;
 
+#[derive(Default)]
+struct Readers {
+    temp: Option<ReadTemp>,
+    applications: Option<ApplicationReader>,
+}
+
 /// What to scan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
@@ -49,6 +58,8 @@ pub enum Scope {
     Home(PathBuf),
     /// Explicit paths (already `~`-expanded).
     Paths(Vec<PathBuf>),
+    /// Explicitly confirmed application sources and file locations.
+    Applications(Locations),
 }
 
 /// Scan parameters of one generation.
@@ -67,7 +78,7 @@ pub struct ScanRequest {
 #[derive(Clone)]
 pub struct DriverEnv {
     /// Selects the target registry for discovery.
-    pub platform: crate::platform::Platform,
+    pub platform: Platform,
     pub home: crate::Home,
     pub getenv: GetEnv,
     pub read_file: ReadFile,
@@ -108,6 +119,10 @@ pub enum DriverEvent {
         generation: u64,
         roots: Arc<[PathBuf]>,
     },
+    RevisedApplications {
+        generation: u64,
+        locations: Locations,
+    },
     /// Discovery finished; `roots` locations will be scanned.
     Discovered { generation: u64, roots: usize },
     /// The immutable result exists (complete or partial).
@@ -119,6 +134,13 @@ pub enum DriverEvent {
         /// Registered locations resolved for this generation (classification
         /// input); empty when discovery failed for an explicit scan.
         locations: Arc<RegistryContext>,
+    },
+    /// All rows and the scan they belong to arrive in one message.
+    Applications {
+        generation: u64,
+        result: Arc<ScanResult>,
+        locations: Arc<RegistryContext>,
+        index: Arc<Index>,
     },
     /// No result: discovery was interrupted or the scan could not run.
     Failed {
@@ -137,6 +159,8 @@ impl DriverEvent {
     pub fn generation(&self) -> u64 {
         match self {
             DriverEvent::Revised { generation, .. }
+            | DriverEvent::RevisedApplications { generation, .. }
+            | DriverEvent::Applications { generation, .. }
             | DriverEvent::Discovered { generation, .. }
             | DriverEvent::Finished { generation, .. }
             | DriverEvent::Failed { generation, .. }
@@ -158,7 +182,9 @@ pub struct ProgressEvent {
 /// tries to report, without anybody waiting for it.
 #[derive(Debug)]
 pub struct Driver {
-    cmds: Option<Sender<(Start, Option<ReadTemp>)>>,
+    cmds: Option<Sender<(Start, Readers)>>,
+    env: DriverEnv,
+    pub(super) applications: Option<ApplicationReader>,
     events: Receiver<DriverEvent>,
     progress: Receiver<ProgressEvent>,
     exited: Receiver<()>,
@@ -166,7 +192,8 @@ pub struct Driver {
 
 impl Driver {
     pub fn spawn<P: Provider>(engine: Arc<Engine<P>>, env: DriverEnv) -> std::io::Result<Driver> {
-        let (cmds, cmd_rx) = bounded::<(Start, Option<ReadTemp>)>(8);
+        let (cmds, cmd_rx) = bounded::<(Start, Readers)>(8);
+        let preview = env.clone();
         let (etx, events) = bounded::<DriverEvent>(16);
         let (ptx, progress) = bounded::<ProgressEvent>(1);
         let (alive, exited) = bounded::<()>(0);
@@ -181,7 +208,7 @@ impl Driver {
                     stale,
                 };
                 let mut estimates = Estimates::default();
-                while let Ok((s, read_temp)) = cmd_rx.recv() {
+                while let Ok((s, readers)) = cmd_rx.recv() {
                     if s.abort.is_cancelled() {
                         continue; // superseded before it began
                     }
@@ -189,7 +216,7 @@ impl Driver {
                     // scanner down silently: it becomes that generation's
                     // failure and the driver serves the next one.
                     let ran = catch_unwind(AssertUnwindSafe(|| {
-                        generation(&engine, &env, &s, &out, &mut estimates, read_temp)
+                        generation(&engine, &env, &s, &out, &mut estimates, readers)
                     }))
                     .unwrap_or_else(|p| {
                         out.send(DriverEvent::Failed {
@@ -208,6 +235,8 @@ impl Driver {
             })?;
         Ok(Driver {
             cmds: Some(cmds),
+            env: preview,
+            applications: None,
             events,
             progress,
             exited,
@@ -221,9 +250,17 @@ impl Driver {
     }
 
     pub(super) fn start_with(&self, s: Start, read_temp: Option<ReadTemp>) -> bool {
+        let readers = Readers {
+            temp: read_temp,
+            applications: self.applications.clone(),
+        };
         self.cmds
             .as_ref()
-            .is_some_and(|c| c.try_send((s, read_temp)).is_ok())
+            .is_some_and(|c| c.try_send((s, readers)).is_ok())
+    }
+
+    pub(super) fn application_locations(&self) -> Locations {
+        Locations::suggested(self.env.platform, self.env.home.path(), &*self.env.getenv)
     }
 
     /// Disconnects once the driver thread has ended.
@@ -293,8 +330,9 @@ fn generation<P: Provider>(
     s: &Start,
     out: &Out,
     estimates: &mut Estimates,
-    read_temp: Option<ReadTemp>,
+    readers: Readers,
 ) -> bool {
+    let read_temp = readers.temp;
     let g = s.generation;
     let failed = |message: String, interrupted: bool| DriverEvent::Failed {
         generation: g,
@@ -306,6 +344,21 @@ fn generation<P: Provider>(
         && let Err(error) = env.home.require()
     {
         return out.send(failed(error.to_string(), false));
+    }
+
+    if let Scope::Applications(selected) = &s.request.scope {
+        if selected.platform != env.platform || !selected.can_scan() {
+            return out.send(failed("Check application locations".into(), false));
+        }
+
+        if s.confirmed_defaults.is_some()
+            && let Some(locations) = selected.revised(env.home.path(), &*env.getenv)
+        {
+            return out.send(DriverEvent::RevisedApplications {
+                generation: g,
+                locations,
+            });
+        }
     }
 
     // Registered locations are needed for classification whatever is
@@ -328,6 +381,7 @@ fn generation<P: Provider>(
         Scope::Defaults => (defaults, labels),
         Scope::Home(home) => (vec![home.clone()], Vec::new()),
         Scope::Paths(paths) => (paths.clone(), Vec::new()),
+        Scope::Applications(selected) => (selected.paths.to_vec(), Vec::new()),
     };
 
     if s.cancel.is_cancelled() {
@@ -375,7 +429,7 @@ fn generation<P: Provider>(
         None
     };
 
-    let handle = engine.spawn_scan(opts);
+    let handle = engine.spawn_with_preview(opts, matches!(s.request.scope, Scope::Applications(_)));
     let waiter = s.cancel.waiter().clone();
     let idle = never::<()>();
     let mut cancelled = false;
@@ -396,6 +450,22 @@ fn generation<P: Provider>(
 
     let mut result = match handle.join() {
         Ok(r) => r,
+        Err(ScanError::LocationsChanged(paths)) => {
+            if let Scope::Applications(selected) = &s.request.scope
+                && s.confirmed_defaults.is_some()
+                && !s.cancel.is_cancelled()
+            {
+                return out.send(DriverEvent::RevisedApplications {
+                    generation: g,
+                    locations: selected.resolved(paths),
+                });
+            }
+
+            return out.send(failed(
+                "Application locations changed".into(),
+                s.cancel.is_cancelled(),
+            ));
+        }
         Err(e) => return out.send(failed(e.to_string(), false)),
     };
 
@@ -441,12 +511,49 @@ fn generation<P: Provider>(
         })
         .map(|n| n.path())
         .collect();
-    if !out.send(DriverEvent::Finished {
-        generation: g,
-        result,
-        labels: Arc::new(labels),
-        locations: Arc::new(locations),
-    }) {
+
+    let event = if let Scope::Applications(selected) = &s.request.scope {
+        if s.cancel.is_cancelled() || result.info().interrupted {
+            return out.send(failed("Application scan cancelled".into(), true));
+        }
+
+        if let Err(message) = selected.check_request(&result) {
+            return out.send(failed(message.into(), false));
+        }
+
+        let desktops = (env.platform == Platform::Linux)
+            .then(|| (env.getenv)("XDG_CURRENT_DESKTOP").unwrap_or_default());
+        let index = application_index(
+            engine,
+            &result,
+            selected.clone(),
+            readers.applications,
+            desktops,
+            &s.cancel,
+        );
+
+        let index = match index {
+            Ok(Some(index)) if !s.cancel.is_cancelled() => index,
+            Err(e) => return out.send(failed(e.to_string(), s.cancel.is_cancelled())),
+            _ => return out.send(failed("Application scan cancelled".into(), true)),
+        };
+
+        DriverEvent::Applications {
+            generation: g,
+            result,
+            locations: Arc::new(locations),
+            index: Arc::new(index),
+        }
+    } else {
+        DriverEvent::Finished {
+            generation: g,
+            result,
+            labels: Arc::new(labels),
+            locations: Arc::new(locations),
+        }
+    };
+
+    if !out.send(event) {
         return false;
     }
     let volume_of = env.volume_of.clone();
@@ -500,6 +607,46 @@ fn generation<P: Provider>(
     true
 }
 
+fn application_index<P: Provider>(
+    engine: &Engine<P>,
+    result: &ScanResult,
+    selected: Locations,
+    reader: Option<ApplicationReader>,
+    desktops: Option<std::ffi::OsString>,
+    cancel: &CancelToken,
+) -> Result<Option<Index>, ScanError> {
+    let mut failure = None;
+
+    // Only one owned, bounded request can be left behind on cancellation.
+    // Keep the arena and partially assembled rows on the driver.
+    let mut observe = |request| {
+        let reader = reader.clone().ok_or(targets::ConfigError::Binding)?;
+        let stop = cancel.clone();
+        match engine.run_blocking(cancel, move || {
+            reader.observe(request, &|| stop.is_cancelled())
+        }) {
+            Ok(result) => result,
+            Err(error) => {
+                failure = Some(error);
+                Err(targets::ConfigError::Cancelled)
+            }
+        }
+    };
+
+    let index = Index::prepare(
+        result,
+        selected,
+        &mut observe,
+        desktops.as_deref().and_then(|s| s.to_str()),
+        &|| cancel.is_cancelled(),
+    );
+
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(index),
+    }
+}
+
 type Discovered = (Vec<PathBuf>, Vec<RootLabel>, RegistryContext);
 
 fn discover<P: Provider>(
@@ -511,7 +658,8 @@ fn discover<P: Provider>(
     let home = env.home.clone();
     let getenv = env.getenv.clone();
     let read_file = env.read_file.clone();
-    let probe = s.request.probe.then(|| env.probe.clone());
+    let probe = (s.request.probe && !matches!(s.request.scope, Scope::Applications(_)))
+        .then(|| env.probe.clone());
     let cancel = s.cancel.clone();
     let resolved = engine.run_blocking(&s.cancel, move || {
         targets::resolve_discovery(
@@ -540,4 +688,60 @@ fn discover<P: Provider>(
         })
         .unzip();
     Ok((roots, labels, locations))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::MemFs;
+    use std::time::Duration;
+
+    #[test]
+    fn a_cancelled_metadata_job_cannot_retain_the_scan() {
+        let wait = Duration::from_secs(10);
+        let text = "[Desktop Entry]\nType=Application\nName=Example\n";
+        let fs = Arc::new(MemFs::new());
+        fs.file("/apps/test.desktop", text.len() as u64, text.len() as u64);
+        let mut locations = Locations::suggested(Platform::Linux, None, &|_| None);
+        locations.clear();
+        locations.add("/apps".into(), false).unwrap();
+
+        let engine = Arc::new(Engine::new(fs.clone(), 3));
+        let mut releases = Vec::new();
+
+        for _ in 0..2 {
+            let opts = ScanOptions::new(locations.paths.to_vec());
+            let scan = Arc::new(engine.scan(&opts, &CancelToken::new(), None).unwrap());
+            let weak = Arc::downgrade(&scan);
+            let (entered, gate) = bounded(1);
+            let (release, blocked) = bounded(1);
+            releases.push(release);
+            let reader = fs.application_reader(move |_, _| {
+                entered.send(()).unwrap();
+                blocked.recv_timeout(wait).unwrap();
+                Ok(text.into())
+            });
+            let cancel = CancelToken::new();
+            let stop = cancel.clone();
+            let pool = engine.clone();
+            let selected = locations.clone();
+            let driver = std::thread::spawn(move || {
+                application_index(&pool, &scan, selected, Some(reader), None, &stop)
+            });
+            gate.recv_timeout(wait).unwrap();
+            cancel.cancel();
+            assert!(matches!(
+                driver.join().unwrap(),
+                Err(ScanError::Interrupted)
+            ));
+            assert!(
+                weak.upgrade().is_none(),
+                "blocked metadata read retained the arena"
+            );
+        }
+
+        for release in releases {
+            release.send(()).unwrap();
+        }
+    }
 }

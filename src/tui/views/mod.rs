@@ -4,6 +4,7 @@
 //!
 //! Screen layout (rows): header · context line · body · status · key hints.
 
+mod applications;
 mod artifacts;
 pub mod details;
 pub(super) mod diagnostics;
@@ -194,7 +195,9 @@ pub(super) fn render_frame(f: &mut Frame<'_>, app: &App, animate: bool) -> Optio
 
     let layout = footer::layout(area);
 
-    let (status, icon) = if app.mode == Mode::Diagnostics {
+    let (status, icon) = if app.mode == Mode::Applications {
+        (applications::render(f, app, t, layout.content), None)
+    } else if app.mode == Mode::Diagnostics {
         (diagnostics::render(f, app, t, layout.content), None)
     } else {
         render_browsing(f, app, t, area, layout.content, animate)
@@ -298,7 +301,11 @@ fn render_browsing(
         Mode::Filter(form) => filter_form(f, app, t, content, form),
         Mode::Confirm(c) => confirm(f, t, content, c),
         Mode::Dropped { scroll } => position = dropped(f, app, t, content, *scroll),
-        Mode::Normal | Mode::Scope(_) | Mode::Diagnostics | Mode::Input { .. } => {}
+        Mode::Normal
+        | Mode::Scope(_)
+        | Mode::Diagnostics
+        | Mode::Applications
+        | Mode::Input { .. } => {}
     }
     let width = usize::from(w);
 
@@ -462,6 +469,12 @@ pub fn completeness(app: &App) -> Option<(&'static str, bool)> {
 fn rescan_status(app: &App) -> Option<String> {
     if app.data.is_none() || app.provisional() || !app.phase.scanning() {
         return None;
+    }
+
+    if matches!(app.request.scope, super::Scope::Applications(_))
+        && app.phase == Phase::Scanning(crate::scanner::Phase::Complete)
+    {
+        return Some("Reading app records · Ctrl+C cancel".into());
     }
 
     if let Some(pending) = &app.switching {
@@ -1005,6 +1018,7 @@ fn hints(app: &App) -> Vec<Hint> {
     let close = hint("Esc close").essential();
     match &app.mode {
         Mode::Scope(_) => Vec::new(),
+        Mode::Applications => applications::hints(app),
         Mode::Diagnostics => diagnostics::hints(app),
         Mode::Input { kind, .. } => match kind {
             InputKind::Search => vec![
@@ -1196,6 +1210,11 @@ fn browse_hints(app: &App) -> Vec<Hint> {
     {
         keys.push(hint("e Diagnostics").essential());
     }
+
+    if app.applications.index.is_some() && !app.diagnostics.visiting() {
+        keys.push(hint("A Applications").compact("A apps"));
+    }
+
     keys.push(if app.provisional() {
         hint("? help")
     } else {
@@ -1205,6 +1224,8 @@ fn browse_hints(app: &App) -> Vec<Hint> {
         keys.push(hint("Esc close panel").compact("Esc close").essential());
     } else if app.diagnostics.visiting() {
         keys.push(hint("Esc Diagnostics").compact("Esc back").essential());
+    } else if app.applications.visiting() {
+        keys.push(hint("Esc Applications").compact("Esc back").essential());
     } else if app.view == View::Artifacts && app.artifacts.mode != ArtMode::Groups {
         keys.push(hint("Esc back").essential());
     }

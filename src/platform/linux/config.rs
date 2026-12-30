@@ -98,9 +98,9 @@ fn admit_prefix(rec: &statx::Record, autofs: bool) -> Result<Meta, Error> {
 }
 
 /// Linux's metadata calls for the configuration walk.
-pub(crate) struct Native;
+pub(crate) struct Native<const SCANNED: bool>;
 
-impl Namespace for Native {
+impl<const SCANNED: bool> Namespace for Native<SCANNED> {
     type Dir = OwnedFd;
     const PATH_LIMIT: usize = PATH_LIMIT;
 
@@ -119,6 +119,17 @@ impl Namespace for Native {
             return Err(Error::Binding);
         }
         examine(dir, name)
+    }
+
+    fn check_mount(&self, dir: &OwnedFd, name: &OsStr, expected: Option<u64>) -> Result<(), Error> {
+        let rec = record(dir, name)?.ok_or(Error::Changed)?;
+        let (_, mount) = statx::meta_of(&rec).map_err(|_| Error::Incomplete)?;
+
+        if rec.automount_trigger() || Some(mount) != expected {
+            return Err(Error::Changed);
+        }
+
+        Ok(())
     }
 
     fn read_link(&self, dir: &OwnedFd, name: &OsStr) -> Result<Vec<u8>, Errno> {
@@ -151,6 +162,15 @@ impl Namespace for Native {
             ResolveFlags::NO_SYMLINKS,
         )
         .map_err(walk::error)?;
+
+        // A scanned leaf must still be on the verified parent's mount.
+        // Check the opened descriptor before reading even a single byte.
+        if SCANNED {
+            let rec = record(&parent, OsStr::new(""))?.ok_or(Error::Changed)?;
+            let (_, mount) = statx::meta_of(&rec).map_err(|_| Error::Incomplete)?;
+            self.check_mount(&fd, OsStr::new(""), Some(mount))?;
+        }
+
         drop(parent);
         let st = rustix::fs::fstat(&fd).map_err(walk::error)?;
         read_checked(fd, &st, CONFIG_LIMIT, hook, stop, &|file, _| {
@@ -164,7 +184,7 @@ impl Namespace for Native {
 /// (`live`): an explicitly relative path cannot be bound independently
 /// and is never taken against the working directory.
 pub(crate) fn observe(path: &Path, stop: &dyn Fn() -> bool) -> Result<ConfigRead, Error> {
-    walk::observe(&Native, path, stop, &mut |_| {})
+    walk::observe(&Native::<false>, path, stop, &mut |_| {})
 }
 
 /// Reads one configuration file for target discovery: the bounded,
@@ -172,7 +192,9 @@ pub(crate) fn observe(path: &Path, stop: &dyn Fn() -> bool) -> Result<ConfigRead
 /// paths (explicit environment settings) are taken against the working
 /// directory.
 pub fn discover(path: &Path, stop: &dyn Fn() -> bool) -> Result<ConfigRead, Error> {
-    walk::discover(&Native, path, stop, &|| std::env::current_dir().ok())
+    walk::discover(&Native::<false>, path, stop, &|| {
+        std::env::current_dir().ok()
+    })
 }
 
 #[cfg(test)]
@@ -191,7 +213,7 @@ mod tests {
         stop: &dyn Fn() -> bool,
         hook: &mut dyn FnMut(Stage),
     ) -> Result<ConfigRead, Error> {
-        walk::observe(&Native, path, stop, hook)
+        walk::observe(&Native::<false>, path, stop, hook)
     }
 
     fn observe(path: &Path) -> Result<ConfigRead, Error> {

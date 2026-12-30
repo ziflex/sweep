@@ -158,6 +158,7 @@ struct Decision {
 
 pub(crate) struct Coordinator<'a> {
     opts: &'a ScanOptions,
+    pub(super) previewed: bool,
     cancel: CancelToken,
     workers: usize,
     jobs: &'a Sender<Job>,
@@ -246,6 +247,7 @@ impl<'a> Coordinator<'a> {
         }
         Coordinator {
             opts,
+            previewed: false,
             cancel,
             workers,
             jobs,
@@ -520,6 +522,25 @@ impl<'a> Coordinator<'a> {
     /// Unicode normalisation variants and firmlink aliases are recognised,
     /// while distinct hard links stay distinct roots.
     fn classify_roots(&mut self) -> Result<(), ScanError> {
+        // Resolution may canonicalize a linked ancestor. Compare native spellings
+        // here, where all resolutions are final and no listing has been admitted.
+        if self.previewed {
+            let paths = self.roots.iter().map(|r| {
+                r.resolved
+                    .as_ref()
+                    .map_or(&r.requested, |entry| &entry.path)
+            });
+
+            if !paths.clone().map(|p| p.as_os_str()).eq(self
+                .opts
+                .roots
+                .iter()
+                .map(|p| p.as_os_str()))
+            {
+                return Err(ScanError::LocationsChanged(paths.cloned().collect()));
+            }
+        }
+
         self.index_root_names();
         let mut primary: HashMap<EntryKey, usize> = HashMap::new();
         for idx in 0..self.roots.len() {
@@ -1191,6 +1212,35 @@ mod tests {
             looks.get() == 2
         });
         assert_eq!((poll.skip, poll.penalty), (0, 0));
+    }
+
+    #[test]
+    fn changed_preview_stops_before_the_first_listing() {
+        use crate::scanner::{Engine, ScanError, ScanOptions};
+        use crate::testkit::MemFs;
+        use std::sync::Arc;
+
+        for workers in [1, 4] {
+            let fs = Arc::new(MemFs::new());
+            fs.mkdir_all("/desktop")
+                .file("/resolved/apps/tool", 7, 8)
+                .symlink("/alias", "/resolved");
+            let engine = Arc::new(Engine::new(fs.clone(), workers));
+            let opts = ScanOptions::new(vec!["/desktop".into(), "/alias/apps".into()]);
+            let changed = engine.spawn_with_preview(opts, true).join();
+            let Err(ScanError::LocationsChanged(paths)) = changed else {
+                panic!("expected revised preview");
+            };
+            assert_eq!(paths[0].as_os_str(), "/desktop");
+            assert_eq!(paths[1].as_os_str(), "/resolved/apps");
+            assert!(fs.opened().is_empty());
+            let result = engine
+                .spawn_with_preview(ScanOptions::new(paths), true)
+                .join()
+                .unwrap();
+            assert_eq!(result.totals().allocated, 8);
+            assert_eq!(fs.opened().len(), 2);
+        }
     }
 
     /// The chain above a root keeps, per directory, whether the provider
