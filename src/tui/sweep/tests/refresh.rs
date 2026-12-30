@@ -958,7 +958,7 @@ fn provisional_arena_cannot_authorize_preparation_even_with_matching_marks() {
         selection: binding,
         analysis: None,
         width: a.size.0,
-        after_sweep: false,
+        show_contents: false,
     })));
     t.rt.apply_sweep();
     assert_eq!(t.app().sweep.page, Page::Blocked);

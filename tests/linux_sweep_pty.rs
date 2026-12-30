@@ -40,6 +40,8 @@ mod denial_pty;
 mod denial_tree;
 #[path = "support/landlock.rs"]
 mod landlock;
+#[path = "support/socket_pty.rs"]
+mod socket_pty;
 
 const REQUIRED: &str = "SWEEP_REMOVAL_FIXTURES";
 /// Set only for the launcher: the PTY device it may write.
@@ -333,6 +335,7 @@ fn release_smoke() {
     assert_eq!(names(lab.path()), lab_names);
 
     denial_pty::run(&root, |test| run_confined(&wd, &parent, &outside, test));
+    socket_pty::run(&root, |test| run_confined(&wd, &parent, &outside, test));
     assert_eq!(snapshot(&keep), after);
     assert_eq!(snapshot(&outside), sentinel);
     assert_eq!(names(lab.path()), lab_names);

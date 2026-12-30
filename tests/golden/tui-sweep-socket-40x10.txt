@@ -1,0 +1,10 @@
+ PERMANENT DELETION · NO UNDO
+ 3 entries · 2 roots
+ Pause builds and file syncing first.
+ A stop won't undo earlier deletions.
+ Sweep may skip changed folders or
+ denied items and delete other entries.
+ Skipped groups · 1
+ Kept parent · /r/Toolbox
+ [ Cancel ]    Delete 1 / 15 · 1 skipped
+ ↑↓ scroll  ←→ choose  Enter  Esc cancel

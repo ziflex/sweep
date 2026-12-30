@@ -186,15 +186,24 @@ fn rich_fs() -> MemFs {
 
 #[test]
 fn fifo_roots_and_links_remain_other_across_worker_counts() {
+    special_roots_and_links(MemFs::fifo);
+}
+
+#[test]
+fn socket_roots_and_links_remain_other_across_worker_counts() {
+    special_roots_and_links(MemFs::socket);
+}
+
+fn special_roots_and_links(create: for<'a> fn(&'a MemFs, &str) -> &'a MemFs) {
     let roots = ["/data", "/data/a/channel", "/data/a/channel", "/direct"];
 
     let scan = |workers| {
         let fs = MemFs::new();
-        fs.mkdir_all("/data/a")
-            .fifo("/data/a/channel")
-            .link("/data/a/channel", "/data/b/input.c")
-            .file("/data/fifo", 8, 512)
-            .fifo("/direct");
+        fs.mkdir_all("/data/a");
+        create(&fs, "/data/a/channel");
+        fs.link("/data/a/channel", "/data/b/input.c")
+            .file("/data/fifo", 8, 512);
+        create(&fs, "/direct");
 
         run(fs, &roots, workers)
     };

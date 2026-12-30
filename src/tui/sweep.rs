@@ -7,7 +7,7 @@ use super::{
 };
 use crate::classify::Analysis;
 use crate::execute as engine;
-use crate::platform::PipeEvidence;
+use crate::platform::SpecialEvidence;
 use crate::scanner::CancelToken;
 use crate::storage::{NodeId, ScanResult, Stats};
 use crossbeam_channel::{Receiver, Sender, bounded, never};
@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 /// The request no longer matches the installed scan or selection.
 const STALE: &str = "The scan or selection changed. Review again";
+pub(super) const SOCKET_NOTICE: &str = "Local programs may use Unix sockets to communicate. Sweep keeps sockets and their parent folders.";
 
 mod projection;
 pub use projection::Projection;
@@ -51,7 +52,7 @@ struct Review {
     selection: Arc<engine::Selection>,
     analysis: Option<Arc<Analysis>>,
     width: u16,
-    after_sweep: bool,
+    show_contents: bool,
 }
 
 /// What a confirmed dispatch consumes: the prepared request, the marks as
@@ -122,8 +123,8 @@ pub(super) struct Preview {
     /// False when classification was unavailable. The warnings then hold
     /// that notice, not labels.
     pub classified: bool,
-    // On a fresh review, expose the new contents even when the user
-    // kept the same folder mark. Format only the visible paths.
+    // Show the exact operations inside folders on reduced and subsequent
+    // reviews, and for any selection with pipes. Format visible paths only.
     contents: Option<Contents>,
 }
 
@@ -145,7 +146,7 @@ fn path(scan: &ScanResult, id: NodeId) -> String {
 fn preview(
     req: &engine::Request,
     analysis: Option<&Analysis>,
-    after_sweep: bool,
+    show_contents: bool,
     stop: &CancelToken,
 ) -> Result<Preview, engine::Error> {
     use std::collections::BTreeMap;
@@ -163,7 +164,7 @@ fn preview(
         stats.add(&node.stats());
         let kind = if node.is_dir() {
             "directory + contents"
-        } else if node.pipe() == PipeEvidence::Fifo {
+        } else if node.special() == SpecialEvidence::Fifo {
             "named pipe"
         } else if node.kind() == crate::platform::Kind::Symlink {
             "symlink only"
@@ -194,7 +195,7 @@ fn preview(
     for &id in req.order() {
         engine::check(stop)?;
 
-        if scan.node(id).pipe() == PipeEvidence::Fifo {
+        if scan.node(id).special() == SpecialEvidence::Fifo {
             pipes += 1;
         }
 
@@ -229,7 +230,7 @@ fn preview(
         warnings,
         includes_temp: req.darwin_temp.is_some(),
         classified: index.is_some(),
-        contents: ((after_sweep || pipes > 0) && req.order().len() > req.roots().len()).then(
+        contents: ((show_contents || pipes > 0) && req.order().len() > req.roots().len()).then(
             || Contents {
                 scan: scan.clone(),
                 order: req.order().to_vec(),
@@ -271,6 +272,7 @@ fn reason(err: engine::Error, protection: engine::Protection) -> String {
             }
         },
         ReadOnlyDirectory => "Read-only folder · no write bits at scan time",
+        Socket => "Unix socket",
         Unsupported => "Only files, folders, symbolic links and named pipes are supported",
         Cancelled => "Cancellation requested",
         Io(libc::EACCES) => "Permission denied (EACCES)",
@@ -321,8 +323,15 @@ fn blocked_reason(
 #[derive(Debug, Clone)]
 struct SummaryRow {
     group: usize,
-    first: Option<usize>,
+    item: SummaryItem,
     count: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SummaryItem {
+    Group,
+    Parent(NodeId),
+    First(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -332,6 +341,7 @@ pub(super) struct Diagnostics {
     protection: engine::Protection,
     summaries: Vec<SummaryRow>,
     details: Vec<(usize, usize)>,
+    has_sockets: bool,
     skipped: bool,
 }
 
@@ -343,22 +353,30 @@ impl Diagnostics {
     ) -> Self {
         let mut summaries = Vec::new();
         let mut details = Vec::new();
+        let mut has_sockets = false;
+
         for (i, g) in groups.iter().enumerate() {
             summaries.push(SummaryRow {
                 group: i,
-                first: None,
+                item: SummaryItem::Group,
                 count: 0,
             });
+            summaries.extend(g.socket_parents.iter().map(|&id| SummaryRow {
+                group: i,
+                item: SummaryItem::Parent(id),
+                count: 0,
+            }));
             // Never merge two causes just because both are Incomplete.
             // First occurrence in raw path order determines the example.
             let mut by_reason = std::collections::HashMap::new();
             let mut rows = Vec::with_capacity(g.findings.len());
             for (j, f) in g.findings.iter().enumerate() {
+                has_sockets |= f.error == engine::Error::Socket;
                 let key = (Self::explanation(&scan, f, protection), f.source);
                 let row = *by_reason.entry(key).or_insert_with(|| {
                     summaries.push(SummaryRow {
                         group: i,
-                        first: Some(j),
+                        item: SummaryItem::First(j),
                         count: 0,
                     });
                     summaries.len() - 1
@@ -378,6 +396,7 @@ impl Diagnostics {
             protection,
             summaries,
             details,
+            has_sockets,
             skipped: false,
         }
     }
@@ -421,18 +440,23 @@ impl Diagnostics {
     fn summary(&self, i: usize) -> Option<String> {
         let row = self.summaries.get(i)?;
         let g = &self.groups[row.group];
-        let Some(j) = row.first else {
-            return Some(format!(
-                "{} · {}",
-                match (self.skipped, self.scan.node(g.root).is_dir()) {
-                    (true, true) if g.split => "Kept parent",
+
+        let j = match row.item {
+            SummaryItem::Group => {
+                let label = match (self.skipped, self.scan.node(g.root).is_dir()) {
+                    (_, true) if g.split => "Kept parent",
                     (true, true) => "Skipped folder",
                     (true, false) => "Skipped entry",
                     (false, true) => "Selected folder",
                     (false, false) => "Blocked entry",
-                },
-                path(&self.scan, g.root)
-            ));
+                };
+
+                return Some(format!("{label} · {}", path(&self.scan, g.root)));
+            }
+            SummaryItem::Parent(id) => {
+                return Some(format!("  Kept parent · {}", path(&self.scan, id)));
+            }
+            SummaryItem::First(j) => j,
         };
         let f = &g.findings[j];
         let reason = Self::explanation(&self.scan, f, self.protection);
@@ -448,6 +472,8 @@ impl Diagnostics {
             )
         } else if id == g.root {
             format!("  {reason}")
+        } else if f.error == engine::Error::Socket {
+            format!("  Kept · {} · {reason}", path(&self.scan, id))
         } else {
             format!("  Blocked entry · {} · {reason}", path(&self.scan, id))
         })
@@ -1113,6 +1139,11 @@ impl App {
             let summary = format!("{marks} selected · {counts}");
             let split = details.groups.iter().any(|g| g.split);
 
+            // Long parent paths can fill the first page on a narrow screen.
+            if details.has_sockets {
+                s.blocked.push(SOCKET_NOTICE.into());
+            }
+
             if split {
                 s.blocked_counts = format!("{marks} selected · {left} to review");
             } else if marks == roots && summary.chars().count() <= COUNTS_WIDTH {
@@ -1124,7 +1155,7 @@ impl App {
 
             if split {
                 s.blocked.push(
-                    "Review includes siblings. Read-only folders and their parents stay in place."
+                    "Review includes siblings, even hidden items. Check all proposed removals."
                         .into(),
                 );
 
@@ -1217,7 +1248,7 @@ impl App {
             scan,
             selection: selected.clone(),
             width: self.size.0,
-            after_sweep: self.sweep.record.is_some(),
+            show_contents: self.sweep.skipped.is_some() || self.sweep.record.is_some(),
         };
         let s = &mut self.sweep;
         s.binding = Some(selected);

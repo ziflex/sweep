@@ -26,6 +26,8 @@ include!("release_binary.rs");
 
 #[path = "denial_pty.rs"]
 mod denial_pty;
+#[path = "socket_pty.rs"]
+mod socket_pty;
 
 fn epoch_directory(path: &Path) {
     let dir = fs::File::open(path).unwrap();
@@ -394,6 +396,8 @@ fn smoke() {
 
     let denial = Lab::new();
     denial_pty::run(&denial.wd.join("root"), |test| denial.run("one", test));
+    let sockets = Lab::new();
+    socket_pty::run(&sockets.wd.join("root"), |test| sockets.run("one", test));
 }
 
 include!("workload.rs");
@@ -634,7 +638,7 @@ fn independent_and_nested_marks() {
 }
 
 #[test]
-#[ignore = "confined release PTY, unsupported entry and partial permission failure"]
+#[ignore = "confined release PTY, socket review and partial permission failure"]
 fn stopped_operations() {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
@@ -652,14 +656,14 @@ fn stopped_operations() {
         s.key(b"W", "Sweep blocked");
         // The socket path and reason share one logical row. A long
         // fixture prefix can wrap the explanation across terminal rows.
-        let blocked = s.until("unsupported socket and blocked controls", |screen| {
+        let blocked = s.until("kept socket and blocked controls", |screen| {
             let text = screen.split_whitespace().collect::<Vec<_>>().join(" ");
-            text.contains(
-                "/batch/socket · Only files, folders, symbolic links and named pipes are supported",
-            ) && text.contains("Enter/Esc return")
+            text.contains("/batch/socket · Unix socket") && text.contains("s Review remaining")
         });
-        assert!(blocked.contains("1 selected · 1 blocked · 0 remaining"));
-        assert!(!blocked.contains("Review remaining") && !blocked.contains("Delete"));
+        assert!(blocked.contains("1 selected · 3 to review") && !blocked.contains("Delete"));
+        s.key(b"s", "[ Cancel ]    Delete");
+        s.wait("4 entries · 3 roots");
+        s.sync();
         s.key(b"\r", "? help");
     });
     assert_eq!(fs::read_dir(&tree).unwrap().count(), 4);

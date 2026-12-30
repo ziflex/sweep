@@ -417,15 +417,29 @@ fn linux_explorer_views(pty: &mut Pty) {
         s.contains("READ-ONLY") && !s.contains("L inspect")
     });
     pty.send(b"V");
+    // The Review header can appear while the plan is still loading.
+    // L needs the plan and an empty selection to report the refusal.
+    pty.wait_screen(100, 30, |s| {
+        s.contains("READ-ONLY REVIEW SUMMARY") && !s.contains("L inspect")
+    });
     pty.send(b"L");
     pty.wait_screen(100, 30, |s| {
         s.contains("only potential cleanup candidates can be selected")
     });
-    // A lone Esc followed at once by a key would read as an Alt chord.
+    // The summary and list share a header. Wait for the summary to close
+    // so a lone Esc and the following key cannot read as an Alt chord.
     pty.send(b"\x1b");
-    pty.wait_screen(100, 30, |s| s.contains("READ-ONLY REVIEW"));
+    pty.wait_screen(100, 30, |s| {
+        s.contains("READ-ONLY REVIEW") && !s.contains("READ-ONLY REVIEW SUMMARY")
+    });
     pty.send(b"?");
     pty.wait_screen(100, 30, |s| s.contains("\u{250c} Help"));
+    pty.send(b"G");
+    pty.wait_screen(100, 30, |s| {
+        s.contains("Sweep keeps sockets and their parent folders.")
+            && s.contains("s reviews all eligible siblings")
+            && s.contains("Cancel restores your marks.")
+    });
     pty.send(b"\x1b");
     pty.wait_screen(100, 30, |s| !s.contains("\u{250c} Help"));
 }

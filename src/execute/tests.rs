@@ -91,6 +91,15 @@ fn ready() -> Request {
 
 #[test]
 fn read_only_subtrees_preserve_home_checks_on_both_platforms() {
+    check_split_protections(0o555, SpecialEvidence::None);
+}
+
+#[test]
+fn socket_parents_preserve_home_checks_on_both_platforms() {
+    check_split_protections(0o755, SpecialEvidence::Socket);
+}
+
+fn check_split_protections(mode: u16, evidence: SpecialEvidence) {
     fn child<'a>(name: &'a [u8], meta: &'a Meta) -> ChildSpec<'a> {
         ChildSpec {
             name,
@@ -111,12 +120,16 @@ fn read_only_subtrees_preserve_home_checks_on_both_platforms() {
     };
     let root = b.add_tree(b"/build", &dir, State::Scanned).unwrap();
     b.root_parents.insert(root, [TOP].into());
-    let locked = Meta {
+    let parent = Meta {
         ino: 2,
+        mode,
+        ..dir
+    };
+    let empty = Meta {
+        ino: 3,
         mode: 0o555,
         ..dir
     };
-    let empty = Meta { ino: 3, ..locked };
     let file = Meta {
         ino: 4,
         kind: Kind::File,
@@ -134,16 +147,21 @@ fn read_only_subtrees_preserve_home_checks_on_both_platforms() {
         .add_children(
             root,
             [
-                child(b"archive", &locked),
+                child(b"archive", &parent),
                 child(b"empty", &empty),
                 child(b"file", &file),
                 child(b"unknown", &missing),
             ],
         )
         .unwrap();
-    let kept = b
-        .add_children(archive, [child(b"kept", &Meta { ino: 6, ..file })])
-        .unwrap();
+    let mut leaf = Meta { ino: 6, ..file };
+
+    if evidence == SpecialEvidence::Socket {
+        leaf.kind = Kind::Other;
+    }
+
+    let kept = b.add_children(archive, [child(b"kept", &leaf)]).unwrap();
+    b.record_special(kept, evidence);
     let other = b
         .add_children(NodeId(4), [child(b"other", &Meta { ino: 7, ..file })])
         .unwrap();
@@ -155,11 +173,24 @@ fn read_only_subtrees_preserve_home_checks_on_both_platforms() {
         let Preparation::Blocked(blocked) =
             Request::prepare_with(scan.clone(), marks, protection, &cancel, |_| {}).unwrap()
         else {
-            panic!("read-only subtree approved")
+            panic!("retained subtree approved")
         };
         assert_eq!(blocked.groups.len(), 1);
         assert!(blocked.groups[0].split);
-        assert_eq!(blocked.groups[0].findings[0].node, archive);
+        let group = &blocked.groups[0];
+        let cause = &group.findings[0];
+
+        if evidence == SpecialEvidence::Socket {
+            assert_eq!((cause.node, cause.error), (kept, Error::Socket));
+            assert_eq!(group.socket_parents, [archive]);
+        } else {
+            assert_eq!(
+                (cause.node, cause.error),
+                (archive, Error::ReadOnlyDirectory)
+            );
+            assert!(group.socket_parents.is_empty());
+        }
+
         assert_eq!(blocked.remaining, [NodeId(2), NodeId(3), NodeId(4)].into());
         assert_eq!(blocked.remaining_roots, 3);
 
@@ -1566,7 +1597,7 @@ fn only_attested_epoch_entries_are_reviewable() {
 
 #[test]
 fn fifo_review_needs_strong_complete_unprotected_evidence() {
-    use PipeEvidence::{Fifo, Unverified};
+    use SpecialEvidence::{Fifo, Socket, Unverified};
 
     let pipe = Meta {
         dev: 1,
@@ -1585,7 +1616,7 @@ fn fifo_review_needs_strong_complete_unprotected_evidence() {
         let review = |path: &[u8], meta: Meta, evidence| {
             let mut b = ScanBuilder::new();
             let id = b.add_tree(path, &meta, State::Scanned).unwrap();
-            b.record_pipe(id, evidence);
+            b.record_special(id, evidence);
             b.root_parents.insert(id, [TOP].into());
             let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
             let marks = Selection::capture(&scan, 1, &[id].into());
@@ -1603,9 +1634,11 @@ fn fifo_review_needs_strong_complete_unprotected_evidence() {
         };
 
         assert_eq!(review(b"/input.c", pipe, Fifo), None);
+        assert_eq!(review(b"/input.c", pipe, Socket), Some(Error::Socket));
         assert_eq!(review(protected, pipe, Fifo), Some(Error::Protected));
+        assert_eq!(review(protected, pipe, Socket), Some(Error::Protected));
         assert_eq!(
-            review(b"/fifo", pipe, PipeEvidence::None),
+            review(b"/fifo", pipe, SpecialEvidence::None),
             Some(Error::Unsupported)
         );
         assert_eq!(
@@ -1615,34 +1648,27 @@ fn fifo_review_needs_strong_complete_unprotected_evidence() {
                     kind: Kind::Unknown,
                     ..pipe
                 },
-                PipeEvidence::None
+                SpecialEvidence::None
             ),
             Some(Error::Unsupported)
         );
         assert_eq!(review(b"/fifo", pipe, Unverified), Some(Error::Incomplete));
-        assert_eq!(
-            review(
-                b"/fifo",
-                Meta {
-                    mount_point: true,
-                    ..pipe
-                },
-                Fifo
-            ),
-            Some(Error::Boundary)
-        );
+        let boundary = Meta {
+            mount_point: true,
+            ..pipe
+        };
+        assert_eq!(review(b"/fifo", boundary, Fifo), Some(Error::Boundary));
+        assert_eq!(review(b"/fifo", boundary, Socket), Some(Error::Boundary));
 
         for epoch_birth in [false, true] {
+            let epoch = Meta {
+                btime: 0,
+                epoch_birth,
+                ..pipe
+            };
+            assert_eq!(review(b"/fifo", epoch, Fifo), Some(Error::UnverifiedEpoch));
             assert_eq!(
-                review(
-                    b"/fifo",
-                    Meta {
-                        btime: 0,
-                        epoch_birth,
-                        ..pipe
-                    },
-                    Fifo
-                ),
+                review(b"/fifo", epoch, Socket),
                 Some(Error::UnverifiedEpoch)
             );
         }
@@ -1661,13 +1687,17 @@ fn fifo_review_needs_strong_complete_unprotected_evidence() {
             },
         ] {
             assert_eq!(review(b"/fifo", incomplete, Fifo), Some(Error::Incomplete));
+            assert_eq!(
+                review(b"/fifo", incomplete, Socket),
+                Some(Error::Incomplete)
+            );
         }
     }
 }
 
 #[test]
 fn fifo_peers_must_agree_without_changing_allocation_totals() {
-    use PipeEvidence::{Fifo, Unverified};
+    use SpecialEvidence::{Fifo, Unverified};
     let pipe = Meta {
         dev: 1,
         ino: 7,
@@ -1689,7 +1719,7 @@ fn fifo_peers_must_agree_without_changing_allocation_totals() {
 
         for id in [q, z] {
             b.root_parents.insert(id, [TOP].into());
-            b.record_pipe(id, Fifo);
+            b.record_special(id, Fifo);
         }
 
         b.displaced.insert((pipe.id(), birth));
@@ -1702,14 +1732,15 @@ fn fifo_peers_must_agree_without_changing_allocation_totals() {
 
     for (peer, evidence) in [
         (pipe, Fifo),
-        (pipe, PipeEvidence::None),
+        (pipe, SpecialEvidence::Socket),
+        (pipe, SpecialEvidence::None),
         (pipe, Unverified),
         (
             Meta {
                 kind: Kind::File,
                 ..pipe
             },
-            PipeEvidence::None,
+            SpecialEvidence::None,
         ),
         (Meta { nlink: 1, ..pipe }, Fifo),
         (
@@ -1741,8 +1772,8 @@ fn fifo_peers_must_agree_without_changing_allocation_totals() {
         let mut b = ScanBuilder::new();
         let a = b.add_tree(b"/a", &pipe, State::Scanned).unwrap();
         let z = b.add_tree(b"/z", &peer, State::Scanned).unwrap();
-        b.record_pipe(a, Fifo);
-        b.record_pipe(z, evidence);
+        b.record_special(a, Fifo);
+        b.record_special(z, evidence);
         let scan = b.finish(vec![], ScanInfo::default());
         let same_key = peer.btime == pipe.btime;
         assert_eq!(scan.totals().allocated, pipe.allocated + peer.allocated);
@@ -1763,8 +1794,8 @@ fn fifo_peers_must_agree_without_changing_allocation_totals() {
             let mut b = ScanBuilder::new();
             let a = b.add_tree(b"/a", &pipe, State::Scanned).unwrap();
             let z = b.add_tree(b"/z", &peer, skipped).unwrap();
-            b.record_pipe(a, Fifo);
-            b.record_pipe(z, evidence);
+            b.record_special(a, Fifo);
+            b.record_special(z, evidence);
             let scan = b.finish(vec![], ScanInfo::default());
 
             assert_eq!(scan.totals().allocated, pipe.allocated);
@@ -1979,6 +2010,12 @@ fn gated_pipe_scan(
             .load(std::sync::atomic::Ordering::SeqCst),
         0
     );
+    assert_eq!(
+        fs.stats
+            .socket_opens
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
     result
 }
 
@@ -1998,7 +2035,7 @@ fn check_pipe_review(scan: &Arc<ScanResult>, id: NodeId, eligible: bool) {
             panic!("consistent name was blocked")
         };
         assert_eq!(r.order(), [id]);
-        assert_eq!(scan.node(id).pipe(), PipeEvidence::Fifo);
+        assert_eq!(scan.node(id).special(), SpecialEvidence::Fifo);
     } else {
         let Preparation::Blocked(b) = review else {
             panic!("contradictory name was reviewable")
@@ -2007,7 +2044,7 @@ fn check_pipe_review(scan: &Arc<ScanResult>, id: NodeId, eligible: bool) {
         assert_eq!(b.groups.len(), 1);
         assert_eq!(b.groups[0].findings[0].node, id);
         assert_eq!(b.groups[0].findings[0].error, Error::Incomplete);
-        assert_eq!(scan.node(id).pipe(), PipeEvidence::Unverified);
+        assert_eq!(scan.node(id).special(), SpecialEvidence::Unverified);
     }
 }
 
@@ -2022,6 +2059,16 @@ fn a_nested_root_cannot_borrow_fifo_evidence_across_replacement() {
         for excluded in [false, true] {
             for (before, after) in [
                 ("pipe", "same"),
+                ("socket", "same"),
+                ("socket", "pipe"),
+                ("pipe", "socket"),
+                ("special", "socket"),
+                ("socket", "special"),
+                ("socket", "dir"),
+                ("dir", "socket"),
+                ("socket", "file"),
+                ("file", "socket"),
+                ("socket", "changed mode"),
                 ("pipe", "special"),
                 ("special", "pipe"),
                 ("pipe", "dir"),
@@ -2033,6 +2080,12 @@ fn a_nested_root_cannot_borrow_fifo_evidence_across_replacement() {
                 fs.mkdir_all("/r");
 
                 let change = |kind| match kind {
+                    "socket" => {
+                        fs.socket(path);
+                    }
+                    "file" => {
+                        fs.file(path, 0, 0);
+                    }
                     "pipe" | "new pipe" => {
                         fs.fifo(path);
                     }
@@ -2068,16 +2121,27 @@ fn a_nested_root_cannot_borrow_fifo_evidence_across_replacement() {
                 );
                 let scenario = format!("{before} -> {after}, excluded={excluded}");
 
-                if after == "same" {
+                if before == "socket" && after == "same" {
+                    let Preparation::Blocked(b) = review.unwrap() else {
+                        panic!("socket approved")
+                    };
+                    assert!(b.remaining.is_empty());
+                    assert_eq!(b.groups[0].findings[0].error, Error::Socket);
+                    assert_eq!(scan.node(id).special(), SpecialEvidence::Socket);
+                } else if after == "same" {
                     let Preparation::Ready(r) = review.unwrap() else {
                         panic!("matching {scenario} was blocked")
                     };
                     assert_eq!(r.order(), [id]);
                     assert!(scan.node(id).link_group().is_none());
-                    assert_eq!(scan.node(id).pipe(), PipeEvidence::Fifo);
+                    assert_eq!(scan.node(id).special(), SpecialEvidence::Fifo);
                 } else {
                     assert!(!matches!(review, Ok(Preparation::Ready(_))), "{scenario}");
-                    assert_eq!(scan.node(id).pipe(), PipeEvidence::Unverified, "{scenario}");
+                    assert_eq!(
+                        scan.node(id).special(),
+                        SpecialEvidence::Unverified,
+                        "{scenario}"
+                    );
                 }
             }
         }

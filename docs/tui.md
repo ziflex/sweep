@@ -783,9 +783,22 @@ check the exact names before confirming.
    pipe names can disrupt jobs. Sweep never connects to a pipe or checks
    whether a job is using it. Check the marked names before confirming.
    For a folder containing pipes, scroll through the current contents in
-   deletion order. Each pipe is labelled **named pipe**. A socket, device,
-   whiteout or unknown entry still blocks its group. After `s`, only
+   deletion order. Each pipe is labelled **named pipe**. After `s`, only
    pipes in the remaining operations count toward the warning.
+
+   **Unix socket** means local programs may use that path to communicate.
+   Sweep never tests the endpoint or tries to decide whether it is still
+   in use. It keeps the socket and every enclosing folder through your
+   outermost mark. A directly marked socket stays blocked.
+
+   For example, mark `Toolbox` containing `run/s-1234abcd` (a socket),
+   `run/trace.log` and `downloads/archive`. Press `W` to see why Sweep
+   keeps the socket, `run` and `Toolbox`. Press `s` to review two roots,
+   `downloads` and `run/trace.log`. The three operations in order are
+   `downloads/archive`, `downloads` and `run/trace.log`. If a second
+   eligible folder such as `plugins` exists, the review includes it too.
+   To remove only the archive, cancel, unmark `Toolbox`, mark the archive
+   and press `W` again.
 
    Classification shows representative direct and inherited labels,
    or an unavailable warning if analysis was unfinished. Labels are
@@ -823,14 +836,17 @@ check the exact names before confirming.
    still keeps such a folder. To include one, change its mode yourself and
    rescan.
 
-   - **`s` Review remaining** leaves each read-only subtree intact,
-     including any marks inside it. **Kept parent** identifies a selection
-     where only some contents are up for review. A mark directly inside
-     a read-only folder stays out. Other blockers skip the whole affected
-     mark and all marks inside it. Read **Skipped groups**, then scroll
-     through the updated totals, included roots and warnings. **Details**
-     follows the review. Cancel restores your original marks. The shortcut
-     is unavailable if nothing remains or Sweep cannot isolate the failure.
+   - **`s` Review remaining** keeps sockets and read-only subtrees,
+     including any marks inside them. **Kept parent** identifies an
+     enclosing folder that stays. A mark directly inside a read-only
+     folder stays out. Devices, whiteouts, incomplete coverage and other
+     blockers exclude the whole affected mark and all marks inside it.
+     Read **Skipped groups**, then scroll through the new totals, roots,
+     warnings and deletion order. Check **all** eligible siblings, including
+     hidden items and any independent marks. **Details** follows the review.
+     Cancel restores the original marks unless a newer edit or scan has
+     superseded them. The shortcut is unavailable if nothing remains or
+     Sweep cannot isolate the failure.
    - **`4` Selection** restores the original marks and highlights the first
      affected mark when known. Manually removing a folder mark with `-`
      leaves its separately marked children selected.
@@ -1184,7 +1200,7 @@ tick (250 ms, only while a scan runs) ────────┘
   removal, the explorer also checks the folder and highlighted child
   against their previous identities. The *selection* is carried by identity: before the new result is installed,
   each selected entry is fingerprinted in the old result (kind including
-  the FIFO distinction within `other`, object
+  the FIFO and socket distinctions within `other`, object
   identity `(dev, ino, birth time)`, parent directory `(dev, ino)` and
   whether the entry was skipped), its
   path is resolved in the new result (`tui::locate`: the trees and every

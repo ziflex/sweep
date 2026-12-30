@@ -1,0 +1,24 @@
+ PERMANENT DELETION · NO UNDO
+ 3 entries · 2 roots
+ Pause builds and file syncing first. A stop won't undo earlier deletions.
+ Sweep may skip changed folders or denied items and delete other entries.
+ Skipped groups · 1
+ Kept parent · /r/Toolbox
+   Kept parent · /r/Toolbox/run
+   Kept · /r/Toolbox/run/s-1234abcd · Unix socket
+ Snapshot · 18 B logical · 1.5 KB allocated per path
+ Space released is unknown.
+ Selected roots · includes hidden items
+ directory + contents  /r/Toolbox/downloads
+ file  /r/Toolbox/run/trace.log
+ Current contents · deletion order
+ /r/Toolbox/downloads/archive
+ /r/Toolbox/downloads
+ /r/Toolbox/run/trace.log
+
+
+
+
+
+ [ Cancel ]    Delete                                                             1 / 13 · 1 skipped
+ ↑↓ scroll · ←→ choose · Enter select · Esc cancel

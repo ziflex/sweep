@@ -14,8 +14,8 @@
 //! what tests observe.
 
 use crate::platform::{
-    DirReader, ErrClass, FileId, FsError, Kind, Listing, Meta, PipeEvidence, Provider, Resolved,
-    RootEvidence, SysOp,
+    DirReader, ErrClass, FileId, FsError, Kind, Listing, Meta, Provider, Resolved, RootEvidence,
+    SpecialEvidence, SysOp,
 };
 use crossbeam_channel::{Receiver, Sender, bounded};
 use std::collections::{BTreeMap, HashMap};
@@ -31,7 +31,7 @@ pub const MEMFS_TIME_NS: i64 = 1_704_164_645 * 1_000_000_000;
 #[derive(Debug, Clone)]
 struct MNode {
     meta: Meta,
-    pipe: PipeEvidence,
+    special: SpecialEvidence,
     children: BTreeMap<Vec<u8>, usize>,
     target: Vec<u8>,
 }
@@ -80,6 +80,8 @@ pub struct MemStats {
     /// Attempts to open a pipe, including ones rejected as non-directories.
     #[cfg(test)]
     pub(crate) pipe_opens: AtomicUsize,
+    #[cfg(test)]
+    pub(crate) socket_opens: AtomicUsize,
     pub opens: AtomicUsize,
     pub open_now: AtomicUsize,
     pub open_max: AtomicUsize,
@@ -125,7 +127,7 @@ impl MemFs {
     pub fn new() -> MemFs {
         let root = MNode {
             meta: dir_meta(1, 1),
-            pipe: PipeEvidence::None,
+            special: SpecialEvidence::None,
             children: BTreeMap::new(),
             target: Vec::new(),
         };
@@ -320,10 +322,16 @@ impl MemFs {
     }
 
     fn insert_raw(&self, path: &[u8], meta: Meta, target: &[u8]) -> u64 {
-        self.insert_entry(path, meta, target, PipeEvidence::None)
+        self.insert_entry(path, meta, target, SpecialEvidence::None)
     }
 
-    fn insert_entry(&self, path: &[u8], mut meta: Meta, target: &[u8], pipe: PipeEvidence) -> u64 {
+    fn insert_entry(
+        &self,
+        path: &[u8],
+        mut meta: Meta,
+        target: &[u8],
+        special: SpecialEvidence,
+    ) -> u64 {
         let mut nodes = self.nodes();
         let (parent, name) = self.parent_and_name(&nodes, path);
         meta.dev = if meta.dev == 0 {
@@ -336,7 +344,7 @@ impl MemFs {
         let idx = nodes.len();
         nodes.push(MNode {
             meta,
-            pipe,
+            special,
             children: BTreeMap::new(),
             target: target.to_vec(),
         });
@@ -401,22 +409,27 @@ impl MemFs {
 
     /// Creates an unsupported special entry.
     pub fn other(&self, path: &str) -> &MemFs {
-        self.special(path, PipeEvidence::None)
+        self.special(path, SpecialEvidence::None)
     }
 
     /// Creates a named pipe with positive no-follow metadata.
     pub fn fifo(&self, path: &str) -> &MemFs {
-        self.special(path, PipeEvidence::Fifo)
+        self.special(path, SpecialEvidence::Fifo)
     }
 
-    fn special(&self, path: &str, pipe: PipeEvidence) -> &MemFs {
+    /// Creates a Unix socket with positive no-follow metadata.
+    pub fn socket(&self, path: &str) -> &MemFs {
+        self.special(path, SpecialEvidence::Socket)
+    }
+
+    fn special(&self, path: &str, special: SpecialEvidence) -> &MemFs {
         let m = Meta {
             kind: Kind::Other,
             mode: 0o644,
             nlink: 1,
             ..times()
         };
-        self.insert_entry(path.as_bytes(), m, b"", pipe);
+        self.insert_entry(path.as_bytes(), m, b"", special);
         self
     }
 
@@ -644,11 +657,11 @@ impl MemFs {
         meta.allocated = allocated;
         let (p, name) = self.parent_and_name(&nodes, path.as_bytes());
         let new = nodes.len();
-        let pipe = nodes[idx].pipe;
+        let special = nodes[idx].special;
 
         nodes.push(MNode {
             meta,
-            pipe,
+            special,
             children: BTreeMap::new(),
             target: Vec::new(),
         });
@@ -788,7 +801,7 @@ struct MemEntry {
     name: Vec<u8>,
     meta: Result<Meta, FsError>,
     kind: Kind,
-    pipe: PipeEvidence,
+    special: SpecialEvidence,
 }
 
 /// An open MemFs directory: a snapshot taken at open time.
@@ -822,11 +835,11 @@ impl DirReader for MemDir {
                 name,
                 meta,
                 kind,
-                pipe,
+                special,
             } = &self.entries[self.pos];
 
             match meta {
-                Ok(m) => out.push_observed(name, *m, None, *pipe),
+                Ok(m) => out.push_observed(name, *m, None, *special),
                 Err(e) => out.push(
                     name,
                     Meta {
@@ -920,7 +933,7 @@ impl Provider for MemFs {
 
         let nodes = self.nodes();
 
-        evidence.pipe = nodes[idx].pipe;
+        evidence.special = nodes[idx].special;
 
         Ok(Resolved {
             path: PathBuf::from(OsString::from_vec(canon)),
@@ -968,8 +981,13 @@ impl Provider for MemFs {
         let node = &nodes[idx];
 
         #[cfg(test)]
-        if node.pipe == PipeEvidence::Fifo {
+        if node.special == SpecialEvidence::Fifo {
             self.stats.pipe_opens.fetch_add(1, Ordering::SeqCst);
+        }
+
+        #[cfg(test)]
+        if node.special == SpecialEvidence::Socket {
+            self.stats.socket_opens.fetch_add(1, Ordering::SeqCst);
         }
 
         if node.meta.kind == Kind::Symlink {
@@ -1006,7 +1024,7 @@ impl Provider for MemFs {
                 name: name.clone(),
                 meta,
                 kind,
-                pipe: nodes[ci].pipe,
+                special: nodes[ci].special,
             });
         }
 

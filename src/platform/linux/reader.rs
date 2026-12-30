@@ -254,17 +254,17 @@ impl<S: Source> Reader<S> {
                 .stat(name)
                 .map_err(|e| FsError::os(SysOp::Lstat, e.raw_os_error()))
                 .and_then(|r| {
-                    let (meta, mount, pipe) = r.for_scan(&mut out.displaced)?;
-                    Ok((meta, mount, r.automount_trigger(), pipe))
+                    let (meta, mount, special) = r.for_scan(&mut out.displaced)?;
+                    Ok((meta, mount, r.automount_trigger(), special))
                 });
 
             match observed {
-                Ok((mut meta, mnt_id, trigger, pipe)) => {
+                Ok((mut meta, mnt_id, trigger, special)) => {
                     // An automount or referral point belongs to the
                     // filesystem it would mount, even before it is mounted
                     // (same mount ID): a boundary, never entered unasked.
                     meta.mount_point = mnt_id != *dir_mnt_id || trigger;
-                    out.push_observed(bytes, meta, None, pipe);
+                    out.push_observed(bytes, meta, None, special);
                 }
                 // Only the kind from d_type survives in a failed public row:
                 // no identity, no size.
@@ -485,17 +485,25 @@ mod tests {
 
     #[test]
     fn pipe_evidence_never_comes_from_a_listing_hint() {
-        use crate::platform::PipeEvidence;
+        use crate::platform::SpecialEvidence;
 
         let src = Fake {
             fills: VecDeque::from([Ok(vec![
                 (b"fifo".to_vec(), Kind::Other),
                 (b"file.c".to_vec(), Kind::File),
                 (b"failed".to_vec(), Kind::Other),
+                (b"regular".to_vec(), Kind::File),
             ])]),
             stats: HashMap::from([
                 (b"file.c".to_vec(), Ok(record(Kind::Other, 7))),
                 (b"failed".to_vec(), Err(Errno::IO)),
+                (
+                    b"regular".to_vec(),
+                    Ok(Record {
+                        mode: libc::S_IFSOCK as u16,
+                        ..record(Kind::Other, 8)
+                    }),
+                ),
             ]),
             ..Fake::default()
         };
@@ -503,23 +511,27 @@ mod tests {
         assert!(err.is_none());
         let e = out.entries();
         assert_eq!(
-            (e[0].meta.kind, e[0].pipe),
-            (Kind::File, PipeEvidence::None)
+            (e[0].meta.kind, e[0].special),
+            (Kind::File, SpecialEvidence::None)
         );
         assert_eq!(
-            (e[1].meta.kind, e[1].pipe),
-            (Kind::Other, PipeEvidence::Fifo)
+            (e[1].meta.kind, e[1].special),
+            (Kind::Other, SpecialEvidence::Fifo)
         );
         assert_eq!(
-            (e[2].meta.kind, e[2].pipe),
-            (Kind::Other, PipeEvidence::None)
+            (e[2].meta.kind, e[2].special),
+            (Kind::Other, SpecialEvidence::None)
         );
         assert!(e[2].error.is_some());
+        assert_eq!(
+            (e[3].meta.kind, e[3].special),
+            (Kind::Other, SpecialEvidence::Socket)
+        );
     }
 
     #[test]
     fn failed_fifo_record_retains_only_the_returned_private_identity() {
-        use crate::platform::PipeEvidence;
+        use crate::platform::SpecialEvidence;
         use rustix::fs::StatxFlags;
 
         for missing in [
@@ -549,8 +561,8 @@ mod tests {
             assert_eq!(rows[0].error.unwrap().errno, libc::ENOTSUP);
             assert_eq!(rows[0].meta.ino, 0);
             assert_eq!(rows[0].meta.kind, Kind::File);
-            assert_eq!(rows[1].pipe, PipeEvidence::Fifo);
-            assert_eq!(rows[2].pipe, PipeEvidence::Fifo);
+            assert_eq!(rows[1].special, SpecialEvidence::Fifo);
+            assert_eq!(rows[2].special, SpecialEvidence::Fifo);
             let m = rows[1].meta;
             assert_eq!(m.nlink, 1);
 

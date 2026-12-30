@@ -1,0 +1,10 @@
+ Nothing deleted · Sweep blocked
+ 1 selected · 2 to review
+ Local programs may use Unix sockets
+ to communicate. Sweep keeps sockets
+ and their parent folders.
+ Review includes siblings, even hidden
+ items. Check all proposed removals.
+ Kept parent · /r/Toolbox
+ Marks retained                    1 / 5
+ ↑↓ scroll · s review · Enter/Esc back

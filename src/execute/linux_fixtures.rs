@@ -424,7 +424,11 @@ fn changes_protection_and_interruption() {
                     if p.phase == Phase::Removing && p.counts.removed == 1 {
                         match case {
                             "cancel" => token.cancel(),
-                            "partial" => fs::write(dir.join(".new"), b"new").unwrap(),
+                            "partial" => {
+                                fs::write(dir.join(".new"), b"new").unwrap();
+                                // Test drift before b, even in the first unlink's clock tick.
+                                continuation::touch_folder(&dir);
+                            }
                             "during" => fs::write(&b, b"concurrent modification").unwrap(),
                             _ => {}
                         }
@@ -456,7 +460,11 @@ fn changes_protection_and_interruption() {
                 assert_eq!(fs::read(&control).unwrap(), b"unchanged");
                 assert!(dir.try_exists().unwrap());
                 match case {
-                    "partial" => assert_eq!(fs::read(dir.join(".new")).unwrap(), b"new"),
+                    "partial" => {
+                        assert_eq!(report.attempts().len(), 1);
+                        assert_eq!(fs::read(&b).unwrap(), b"unchanged");
+                        assert_eq!(fs::read(dir.join(".new")).unwrap(), b"new");
+                    }
                     "late" => assert_eq!(fs::read(dir.join(".late")).unwrap(), b"x"),
                     "replace" => assert_eq!(fs::read(&b).unwrap(), b"new"),
                     "substitute" => assert!(fs::symlink_metadata(&b).unwrap().is_symlink()),
@@ -550,7 +558,7 @@ fn permission_and_unsupported_object() {
             let b = blocked(&s, &[&second, &sock]);
             assert_eq!(b.groups.len(), 2);
             for g in &b.groups {
-                assert_eq!(g.findings[0].error, Error::Unsupported);
+                assert_eq!(g.findings[0].error, Error::Socket);
             }
             assert!(b.remaining.is_empty());
             assert!(second.try_exists().unwrap() && sock.try_exists().unwrap());
@@ -813,6 +821,8 @@ const UI_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
 mod continuation;
 #[path = "../../tests/support/pipes.rs"]
 mod pipes;
+#[path = "../../tests/support/sockets.rs"]
+mod socket_review;
 
 #[test]
 fn permission_denial_boundaries() {
@@ -950,6 +960,16 @@ fn place_socket(path: &Path) {
     let name = Path::new("socket");
     drop(std::os::unix::net::UnixListener::bind(name).unwrap());
     fs::rename(name, path).unwrap();
+}
+
+#[test]
+fn interactive_socket_review() {
+    supervise(
+        "execute::linux_fixtures::interactive_socket_review",
+        |base| {
+            socket_review::interactive(base, explorer, place_socket);
+        },
+    );
 }
 
 #[test]

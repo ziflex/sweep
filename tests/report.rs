@@ -95,15 +95,19 @@ fn names(r: &report::ScanReport) -> String {
 
 #[test]
 fn fifo_reports_are_identical_to_other_special_entries() {
-    let render = |pipe| {
+    compare_special_reports(MemFs::fifo);
+}
+
+#[test]
+fn socket_reports_are_identical_to_other_special_entries() {
+    compare_special_reports(MemFs::socket);
+}
+
+fn compare_special_reports(special: for<'a> fn(&'a MemFs, &str) -> &'a MemFs) {
+    let render = |create: for<'a> fn(&'a MemFs, &str) -> &'a MemFs| {
         let fs = MemFs::new();
         fs.mkdir_all("/data");
-
-        if pipe {
-            fs.fifo("/data/input.c");
-        } else {
-            fs.other("/data/input.c");
-        }
+        create(&fs, "/data/input.c");
 
         fs.link("/data/input.c", "/direct");
         let res = scan_fs(fs, &["/data", "/direct"]);
@@ -126,7 +130,7 @@ fn fifo_reports_are_identical_to_other_special_entries() {
         (doc, text_scan(&report, None))
     };
 
-    assert_eq!(render(true), render(false));
+    assert_eq!(render(special), render(MemFs::other));
 }
 
 #[test]

@@ -33,8 +33,8 @@ pub use capacity::important_capacity;
 pub use volumes::{volume_of, volumes};
 
 use super::{
-    DirReader, ErrClass, FileId, FsError, Kind, Listing, Meta, PipeEvidence, Provider, Resolved,
-    RootEvidence, SysOp,
+    DirReader, ErrClass, FileId, FsError, Kind, Listing, Meta, Provider, Resolved, RootEvidence,
+    SpecialEvidence, SysOp,
 };
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, Stat};
 use std::collections::HashMap;
@@ -141,11 +141,11 @@ pub(crate) fn meta_from_stat(st: &Stat) -> Meta {
     }
 }
 
-pub(super) fn pipe_from_stat(st: &Stat) -> PipeEvidence {
-    if st.st_mode & libc::S_IFMT == libc::S_IFIFO {
-        PipeEvidence::Fifo
-    } else {
-        PipeEvidence::None
+pub(super) fn special_from_stat(st: &Stat) -> SpecialEvidence {
+    match st.st_mode & libc::S_IFMT {
+        libc::S_IFIFO => SpecialEvidence::Fifo,
+        libc::S_IFSOCK => SpecialEvidence::Socket,
+        _ => SpecialEvidence::None,
     }
 }
 
@@ -169,7 +169,7 @@ fn kind_from_dtype(t: rustix::fs::FileType) -> Kind {
 /// (experiment in docs/accounting.md). It follows a final symbolic link, so the answer is
 /// accepted only if it names the same object in the same directory;
 /// otherwise (a concurrent replacement) the caller keeps the requested name.
-fn entry_name(path: &Path) -> Option<(Vec<u8>, Meta, PipeEvidence)> {
+fn entry_name(path: &Path) -> Option<(Vec<u8>, Meta, SpecialEvidence)> {
     let canon = std::fs::canonicalize(path).ok()?;
     if canon.parent() != path.parent() {
         return None;
@@ -181,23 +181,23 @@ fn entry_name(path: &Path) -> Option<(Vec<u8>, Meta, PipeEvidence)> {
 }
 
 // Keep the original stat for reporting if a follow-up cannot confirm it.
-// A failed repeat lookup must not leave a pipe eligible for removal.
+// A failed repeat lookup withholds evidence for removal or splitting.
 fn corroborate_name(
     root: &mut Resolved,
     evidence: &mut RootEvidence,
-    stored: Option<(Vec<u8>, Meta, PipeEvidence)>,
+    stored: Option<(Vec<u8>, Meta, SpecialEvidence)>,
 ) {
     let Some((name, again, observed)) = stored else {
-        if evidence.pipe == PipeEvidence::Fifo {
-            evidence.pipe = PipeEvidence::Unverified;
+        if evidence.special.identified() {
+            evidence.special = SpecialEvidence::Unverified;
         }
 
         return;
     };
     let meta = &root.meta;
-    evidence.pipe = evidence.pipe.reconcile(meta, observed, &again);
+    evidence.special = evidence.special.reconcile(meta, observed, &again);
 
-    if evidence.pipe == PipeEvidence::Unverified {
+    if evidence.special == SpecialEvidence::Unverified {
         evidence.displaced.push((again.id(), again.btime));
     } else if again.id() == meta.id() && again.kind == meta.kind {
         root.name = Some(name);
@@ -209,9 +209,9 @@ pub fn lstat(path: &Path) -> Result<Meta, FsError> {
     observed_lstat(path).map(|(meta, _)| meta)
 }
 
-fn observed_lstat(path: &Path) -> Result<(Meta, PipeEvidence), FsError> {
+fn observed_lstat(path: &Path) -> Result<(Meta, SpecialEvidence), FsError> {
     rustix::fs::lstat(path)
-        .map(|s| (meta_from_stat(&s), pipe_from_stat(&s)))
+        .map(|s| (meta_from_stat(&s), special_from_stat(&s)))
         .map_err(|e| FsError::os(SysOp::Lstat, errno_of(e)))
 }
 
@@ -236,13 +236,13 @@ fn observe_root(path: &Path, evidence: &mut RootEvidence) -> Result<Resolved, Fs
         _ => std::fs::canonicalize(&abs).map_err(|e| FsError::from_io(SysOp::Realpath, &e))?,
     };
 
-    let (meta, pipe) = observed_lstat(&resolved)?;
+    let (meta, special) = observed_lstat(&resolved)?;
     let parent = resolved
         .parent()
         .and_then(|p| lstat(p).ok())
         .map(|m| m.id());
     let name = resolved.file_name().map(|n| n.as_bytes().to_vec());
-    evidence.pipe = pipe;
+    evidence.special = special;
     let mut root = Resolved {
         path: resolved,
         meta,
@@ -250,9 +250,10 @@ fn observe_root(path: &Path, evidence: &mut RootEvidence) -> Result<Resolved, Fs
         name,
     };
 
-    // realpath can name a sibling link of a FIFO. Keep the requested
+    // realpath can name a sibling link of a FIFO. Apply the same check
+    // to sockets, which also have no regular file data. Keep the requested
     // spelling for public lookup, which must never list a directory.
-    let multiple = pipe == PipeEvidence::Fifo && meta.nlink > 1;
+    let multiple = special.identified() && meta.nlink > 1;
 
     if !multiple && !matches!(meta.kind, Kind::Dir | Kind::Symlink) {
         let stored = entry_name(&root.path);
@@ -296,7 +297,7 @@ impl Provider for Darwin {
     ) -> Result<Resolved, FsError> {
         let mut root = observe_root(path, evidence)?;
 
-        if evidence.pipe == PipeEvidence::Fifo && root.meta.nlink > 1 {
+        if evidence.special.identified() && root.meta.nlink > 1 {
             pipe_name::verify(&mut root, evidence, stale)?;
         }
 
@@ -394,10 +395,10 @@ pub(crate) fn read_fstatat(
             .fd()
             .map_err(|e| FsError::os(SysOp::Readdir, errno_of(e)))?;
         match stat_entry(fd, name) {
-            Ok((mut meta, pipe)) => {
+            Ok((mut meta, special)) => {
                 meta.mount_point =
                     meta.kind == Kind::Dir && mounts.iter().any(|m| m.as_bytes() == bytes);
-                out.push_observed(bytes, meta, None, pipe);
+                out.push_observed(bytes, meta, None, special);
             }
             Err(e) => {
                 let kind = kind_from_dtype(entry.file_type());
@@ -421,7 +422,7 @@ pub(crate) fn read_fstatat(
 pub(crate) fn fstatat_name(
     dirfd: impl rustix::fd::AsFd,
     name: &[u8],
-) -> Result<(Meta, PipeEvidence), FsError> {
+) -> Result<(Meta, SpecialEvidence), FsError> {
     let c = std::ffi::CString::new(name).map_err(|_| FsError::os(SysOp::Lstat, libc::EINVAL))?;
     stat_entry(dirfd, &c)
 }
@@ -429,7 +430,7 @@ pub(crate) fn fstatat_name(
 fn stat_entry(
     fd: impl rustix::fd::AsFd,
     name: &std::ffi::CStr,
-) -> Result<(Meta, PipeEvidence), FsError> {
+) -> Result<(Meta, SpecialEvidence), FsError> {
     let st = rustix::fs::statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW)
         .map_err(|e| FsError::os(SysOp::Lstat, errno_of(e)))?;
     let mut meta = meta_from_stat(&st);
@@ -437,7 +438,7 @@ fn stat_entry(
         attributes::corroborate(fd, name, &mut meta);
     }
 
-    Ok((meta, pipe_from_stat(&st)))
+    Ok((meta, special_from_stat(&st)))
 }
 
 #[cfg(test)]
@@ -456,7 +457,18 @@ mod tests {
         };
         let replacement = Meta { ino: 7, ..meta };
 
-        for again in [None, Some(replacement), Some(meta)] {
+        use SpecialEvidence::{Fifo, Socket};
+
+        for (special, again, observed) in [
+            (Fifo, None, Fifo),
+            (Fifo, Some(replacement), Fifo),
+            (Fifo, Some(meta), Fifo),
+            (Socket, None, Socket),
+            (Socket, Some(replacement), Socket),
+            (Socket, Some(meta), Socket),
+            (Socket, Some(meta), Fifo),
+            (Fifo, Some(meta), Socket),
+        ] {
             let mut root = Resolved {
                 path: "/r/P".into(),
                 name: Some(b"P".to_vec()),
@@ -464,24 +476,24 @@ mod tests {
                 parent: None,
             };
             let mut evidence = RootEvidence {
-                pipe: PipeEvidence::Fifo,
+                special,
                 ..RootEvidence::default()
             };
 
             corroborate_name(
                 &mut root,
                 &mut evidence,
-                again.map(|m| (b"p".to_vec(), m, PipeEvidence::Fifo)),
+                again.map(|m| (b"p".to_vec(), m, observed)),
             );
             assert_eq!(root.meta, meta);
 
-            if again == Some(meta) {
+            if again == Some(meta) && special == observed {
                 assert_eq!(root.name.as_deref(), Some(b"p".as_slice()));
-                assert_eq!(evidence.pipe, PipeEvidence::Fifo);
+                assert_eq!(evidence.special, special);
                 assert!(evidence.displaced.is_empty());
             } else {
                 assert_eq!(root.name.as_deref(), Some(b"P".as_slice()));
-                assert_eq!(evidence.pipe, PipeEvidence::Unverified);
+                assert_eq!(evidence.special, SpecialEvidence::Unverified);
                 assert_eq!(
                     evidence.displaced,
                     again.map(|m| (m.id(), m.btime)).as_slice()

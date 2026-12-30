@@ -22,7 +22,7 @@
 
 use super::{FstatatDir, fstatat_name, read_fstatat};
 use crate::platform::attrbuf::{self, BulkEntry, REQ_COMMON, REQ_DIR, REQ_FILE, Verdict};
-use crate::platform::{FsError, Kind, Listing, Meta, PipeEvidence, SysOp};
+use crate::platform::{FsError, Kind, Listing, Meta, SpecialEvidence, SysOp};
 use rustix::fd::{AsRawFd, OwnedFd};
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -46,23 +46,23 @@ fn agrees_with_directory(row: &BulkEntry<'_>, stat: &Meta) -> bool {
 }
 
 // A no-follow stat can replace an incomplete bulk observation. It cannot
-// resolve a contradiction between two successful observations of a pipe.
-fn fallback_pipe(
+// resolve a contradiction between two successful observations.
+fn fallback_special(
     row: &BulkEntry<'_>,
-    bulk: PipeEvidence,
+    bulk: SpecialEvidence,
     stat: &Meta,
-    pipe: PipeEvidence,
-) -> PipeEvidence {
+    special: SpecialEvidence,
+) -> SpecialEvidence {
     use attrbuf::*;
 
-    if row.errno != 0 || (bulk == PipeEvidence::None && pipe == PipeEvidence::None) {
-        return pipe;
+    if row.errno != 0 || (bulk == SpecialEvidence::None && special == SpecialEvidence::None) {
+        return special;
     }
 
     let [bits, _, dir, file, _] = row.returned;
     let m = &row.meta;
-    let agrees = pipe == PipeEvidence::Fifo
-        && (bits & ATTR_CMN_OBJTYPE == 0 || bulk == PipeEvidence::Fifo)
+    let agrees = special.identified()
+        && (bits & ATTR_CMN_OBJTYPE == 0 || bulk == special)
         && dir == 0
         && common_fields_agree(row, stat)
         && (file & ATTR_FILE_ALLOCSIZE == 0 || m.allocated == stat.allocated)
@@ -70,9 +70,9 @@ fn fallback_pipe(
         && (file & ATTR_FILE_LINKCOUNT == 0 || m.nlink == stat.nlink);
 
     if agrees {
-        pipe
+        special
     } else {
-        PipeEvidence::Unverified
+        SpecialEvidence::Unverified
     }
 }
 
@@ -103,6 +103,10 @@ pub(crate) fn falls_back(errno: i32) -> bool {
     )
 }
 
+/// Keep the private no-follow evidence together with the stat that supplied it.
+#[derive(Debug)]
+pub struct StatEntry(Meta, SpecialEvidence);
+
 /// The system calls the bulk reader needs, separated so that the recovery
 /// and fallback logic can be tested with synthetic buffers and injected
 /// failures.
@@ -112,8 +116,8 @@ pub trait Source: Send + std::fmt::Debug {
     /// One `getattrlistbulk` call; returns the number of entries (0 = end)
     /// or the errno.
     fn fill(&mut self, buf: &mut [u8]) -> Result<usize, i32>;
-    /// `fstatat(dirfd, name, AT_SYMLINK_NOFOLLOW)` metadata and S_IFIFO bit.
-    fn stat(&self, name: &[u8]) -> Result<(Meta, bool), FsError>;
+    /// `fstatat(dirfd, name, AT_SYMLINK_NOFOLLOW)` metadata and exact special type.
+    fn stat(&self, name: &[u8]) -> Result<StatEntry, FsError>;
     /// Switches to `readdir` + `fstatat` from the first entry.
     fn into_fallback(self, mounts: Vec<OsString>) -> Result<Self::Fallback, FsError>;
 }
@@ -162,8 +166,8 @@ impl Source for FdSource {
         Ok(n as usize)
     }
 
-    fn stat(&self, name: &[u8]) -> Result<(Meta, bool), FsError> {
-        fstatat_name(&self.fd, name).map(|(meta, pipe)| (meta, pipe == PipeEvidence::Fifo))
+    fn stat(&self, name: &[u8]) -> Result<StatEntry, FsError> {
+        fstatat_name(&self.fd, name).map(|(meta, special)| StatEntry(meta, special))
     }
 
     fn into_fallback(self, mounts: Vec<OsString>) -> Result<FstatatDir, FsError> {
@@ -210,7 +214,7 @@ enum Mode<S: Source> {
     Fallback {
         reader: S::Fallback,
         /// Recover the original observation when stat revisits its name.
-        seen: HashMap<Vec<u8>, (usize, PipeEvidence)>,
+        seen: HashMap<Vec<u8>, (usize, SpecialEvidence)>,
         // Allocate the second listing only on an actual rewind.
         scratch: Box<Listing>,
     },
@@ -224,7 +228,7 @@ pub struct BulkDir<S: Source = FdSource> {
     mode: Mode<S>,
     buf: Vec<u8>,
     /// Entries parsed from the last call but not yet handed out.
-    pending: Vec<(Vec<u8>, Meta, Option<FsError>, PipeEvidence)>,
+    pending: Vec<(Vec<u8>, Meta, Option<FsError>, SpecialEvidence)>,
     done: bool,
     /// Names of entries that are mount points (used when the kernel does not
     /// report the mount status, and by the fallback).
@@ -261,16 +265,10 @@ impl<S: Source> BulkDir<S> {
         &self,
         src: &S,
         e: &BulkEntry<'_>,
-        bulk: PipeEvidence,
-    ) -> (Meta, Option<FsError>, PipeEvidence) {
+        bulk: SpecialEvidence,
+    ) -> (Meta, Option<FsError>, SpecialEvidence) {
         let stat = |mount: Option<bool>| match src.stat(e.name) {
-            Ok((mut m, fifo)) => {
-                let pipe = if fifo {
-                    PipeEvidence::Fifo
-                } else {
-                    PipeEvidence::None
-                };
-
+            Ok(StatEntry(mut m, special)) => {
                 if m.kind == Kind::Dir {
                     m.mount_point = mount.unwrap_or_else(|| self.is_mount(e.name));
                     if m.epoch_birth
@@ -280,7 +278,7 @@ impl<S: Source> BulkDir<S> {
                     }
                 }
 
-                (m, None, fallback_pipe(e, bulk, &m, pipe))
+                (m, None, fallback_special(e, bulk, &m, special))
             }
             Err(err) => {
                 let kind = if e.returned[0] & attrbuf::ATTR_CMN_OBJTYPE != 0 {
@@ -289,12 +287,12 @@ impl<S: Source> BulkDir<S> {
                     Kind::Unknown
                 };
 
-                // A failed stat cannot complete the public row. A FIFO
+                // A failed stat cannot complete the public row. A special
                 // identity returned by the first lookup still constrains
                 // other names of the allocation, even on ENOENT.
-                let pipe = match bulk {
-                    PipeEvidence::None => PipeEvidence::None,
-                    _ => PipeEvidence::Unverified,
+                let special = match bulk {
+                    SpecialEvidence::None => SpecialEvidence::None,
+                    _ => SpecialEvidence::Unverified,
                 };
 
                 (
@@ -303,7 +301,7 @@ impl<S: Source> BulkDir<S> {
                         ..Meta::default()
                     },
                     Some(err),
-                    pipe,
+                    special,
                 )
             }
         };
@@ -336,12 +334,12 @@ impl<S: Source> BulkDir<S> {
 
         for i in base..out.len() {
             let e = &out.entries[i];
-            seen.insert(out.name(e).to_vec(), (i, e.pipe));
+            seen.insert(out.name(e).to_vec(), (i, e.special));
 
             // After a rewind, an absent name or failed stat must not
-            // silently leave an earlier pipe eligible for review.
-            if e.pipe == PipeEvidence::Fifo {
-                out.entries[i].pipe = PipeEvidence::Unverified;
+            // silently confirm an earlier FIFO or socket observation.
+            if e.special.identified() {
+                out.entries[i].special = SpecialEvidence::Unverified;
             }
         }
 
@@ -359,8 +357,8 @@ impl<S: Source> BulkDir<S> {
         self.base.get_or_insert(out.len());
         let mut n = 0;
         while n < max {
-            if let Some((name, meta, err, pipe)) = self.pending.pop() {
-                out.push_observed(&name, meta, err, pipe);
+            if let Some((name, meta, err, special)) = self.pending.pop() {
+                out.push_observed(&name, meta, err, special);
                 n += 1;
                 continue;
             }
@@ -378,7 +376,7 @@ impl<S: Source> BulkDir<S> {
                     let more = reader.read_batch(scratch, max - n);
                     for e in scratch.entries() {
                         let name = scratch.name(e);
-                        if let Some((i, pipe)) = seen.get_mut(name) {
+                        if let Some((i, special)) = seen.get_mut(name) {
                             // Preserve the first row and accounting. Only the
                             // private evidence can change on a second sighting.
                             // The scanner appends into one listing. Other
@@ -389,16 +387,16 @@ impl<S: Source> BulkDir<S> {
                             }
 
                             let prior = &mut out.entries[*i];
-                            *pipe = pipe.reconcile(&prior.meta, e.pipe, &e.meta);
-                            prior.pipe = *pipe;
-                            if *pipe == PipeEvidence::Unverified {
-                                out.pipe_hint = true;
+                            *special = special.reconcile(&prior.meta, e.special, &e.meta);
+                            prior.special = *special;
+                            if *special == SpecialEvidence::Unverified {
+                                out.special_hint = true;
                                 if e.error.is_none() && e.meta.kind != Kind::Dir {
                                     out.displaced.push((e.meta.id(), e.meta.btime));
                                 }
                             }
                         } else {
-                            out.push_observed(name, e.meta, e.error, e.pipe);
+                            out.push_observed(name, e.meta, e.error, e.special);
                         }
                     }
 
@@ -430,7 +428,8 @@ impl<S: Source> BulkDir<S> {
 
             let mut parsed = Vec::with_capacity(count);
 
-            if attrbuf::parse_observed(&self.buf, count, |e, pipe| parsed.push((e, pipe))).is_err()
+            if attrbuf::parse_observed(&self.buf, count, |e, special| parsed.push((e, special)))
+                .is_err()
             {
                 drop(parsed);
                 self.fall_back(out)?;
@@ -442,22 +441,22 @@ impl<S: Source> BulkDir<S> {
             };
             let mut batch = Vec::with_capacity(count);
 
-            for (e, pipe) in &parsed {
+            for (e, special) in &parsed {
                 if e.name == b"." || e.name == b".." {
                     continue;
                 }
 
-                let (meta, err, pipe) = self.accept(src, e, *pipe);
+                let (meta, err, special) = self.accept(src, e, *special);
                 let identity = attrbuf::ATTR_CMN_DEVID | attrbuf::ATTR_CMN_FILEID;
 
-                if pipe == PipeEvidence::Unverified
+                if special == SpecialEvidence::Unverified
                     && e.returned[0] & identity == identity
                     && e.meta.kind != Kind::Dir
                 {
                     out.displaced.push((e.meta.id(), e.meta.btime));
                 }
 
-                batch.push((e.name.to_vec(), meta, err, pipe));
+                batch.push((e.name.to_vec(), meta, err, special));
             }
             batch.reverse(); // `pending` is popped from the back
             self.pending = batch;
@@ -520,7 +519,7 @@ mod tests {
         /// Raw buffer to return instead (malformed input).
         raw: VecDeque<Vec<u8>>,
         stats: Entries,
-        stat_fifo: bool,
+        stat_special: SpecialEvidence,
         /// Entries the fallback lists; `None` = setting it up fails.
         fallback: Option<Entries>,
         fallback_fails_after: Option<usize>,
@@ -545,13 +544,13 @@ mod tests {
             }
         }
 
-        fn stat(&self, name: &[u8]) -> Result<(Meta, bool), FsError> {
+        fn stat(&self, name: &[u8]) -> Result<StatEntry, FsError> {
             self.stats
                 .iter()
                 .find(|(n, _)| n == name)
                 .map(|(_, r)| *r)
                 .unwrap_or(Err(FsError::os(SysOp::Lstat, libc::ENOENT)))
-                .map(|meta| (meta, self.stat_fifo))
+                .map(|meta| StatEntry(meta, self.stat_special))
         }
 
         fn into_fallback(self, _: Vec<OsString>) -> Result<FakeFallback, FsError> {
@@ -559,7 +558,7 @@ mod tests {
                 None => Err(FsError::os(SysOp::Readdir, libc::EIO)),
                 Some(entries) => Ok(FakeFallback {
                     entries: entries.into(),
-                    stat_fifo: self.stat_fifo,
+                    stat_special: self.stat_special,
                     fails_after: self.fallback_fails_after,
                     read: 0,
                 }),
@@ -569,7 +568,7 @@ mod tests {
 
     #[derive(Debug)]
     struct FakeFallback {
-        stat_fifo: bool,
+        stat_special: SpecialEvidence,
         entries: VecDeque<(Vec<u8>, Result<Meta, FsError>)>,
         fails_after: Option<usize>,
         read: usize,
@@ -586,10 +585,7 @@ mod tests {
                 };
                 self.read += 1;
                 match m {
-                    Ok(m) if self.stat_fifo => {
-                        out.push_observed(&name, m, None, PipeEvidence::Fifo)
-                    }
-                    Ok(m) => out.push(&name, m, None),
+                    Ok(m) => out.push_observed(&name, m, None, self.stat_special),
                     Err(e) => out.push(&name, Meta::default(), Some(e)),
                 }
             }
@@ -630,26 +626,44 @@ mod tests {
             fills: [Ok(vec![spec.clone()])].into(),
             ..Fake::default()
         });
-        assert_eq!(complete.pipe, PipeEvidence::Fifo);
+        assert_eq!(complete.special, SpecialEvidence::Fifo);
         assert_eq!(complete.error, None);
 
         let mut partial = spec.clone();
         partial.file &= !a::ATTR_FILE_ALLOCSIZE;
 
-        let examine = |s: Spec, stat_fifo| {
+        let examine = |s: Spec, stat_special| {
             observed(Fake {
                 fills: [Ok(vec![s])].into(),
                 stats: stat(),
-                stat_fifo,
+                stat_special,
                 ..Fake::default()
             })
         };
 
-        assert_eq!(examine(partial.clone(), true).pipe, PipeEvidence::Fifo);
         assert_eq!(
-            examine(partial.clone(), false).pipe,
-            PipeEvidence::Unverified
+            examine(partial.clone(), SpecialEvidence::Fifo).special,
+            SpecialEvidence::Fifo
         );
+        assert_eq!(
+            examine(partial.clone(), SpecialEvidence::None).special,
+            SpecialEvidence::Unverified
+        );
+        let mut socket = partial.clone();
+        socket.objtype = a::VSOCK;
+        assert_eq!(
+            examine(socket.clone(), SpecialEvidence::Socket).special,
+            SpecialEvidence::Socket
+        );
+        assert_eq!(
+            examine(socket, SpecialEvidence::Fifo).special,
+            SpecialEvidence::Unverified
+        );
+        assert_eq!(
+            examine(partial.clone(), SpecialEvidence::Socket).special,
+            SpecialEvidence::Unverified
+        );
+
         let edits: &[fn(&mut Spec)] = &[
             |s| s.objtype = 6, // socket
             |s| s.datalen = -1,
@@ -662,7 +676,10 @@ mod tests {
         for edit in edits {
             let mut conflict = partial.clone();
             edit(&mut conflict);
-            assert_eq!(examine(conflict, true).pipe, PipeEvidence::Unverified);
+            assert_eq!(
+                examine(conflict, SpecialEvidence::Fifo).special,
+                SpecialEvidence::Unverified
+            );
         }
 
         // The fallback row now owns the public accounting. The original
@@ -672,7 +689,7 @@ mod tests {
             Fake {
                 fills: [Ok(vec![partial])].into(),
                 stats: vec![(spec.name.clone(), Ok(replaced))],
-                stat_fifo: true,
+                stat_special: SpecialEvidence::Fifo,
                 ..Fake::default()
             },
             1,
@@ -685,23 +702,26 @@ mod tests {
 
         let mut missing = spec.clone();
         missing.cmn &= !a::ATTR_CMN_OBJTYPE;
-        assert_eq!(examine(missing.clone(), true).pipe, PipeEvidence::Fifo);
+        assert_eq!(
+            examine(missing.clone(), SpecialEvidence::Fifo).special,
+            SpecialEvidence::Fifo
+        );
         let failed = observed(Fake {
             fills: [Ok(vec![missing])].into(),
             ..Fake::default()
         });
         assert!(failed.error.is_some());
-        assert_eq!(failed.pipe, PipeEvidence::None);
+        assert_eq!(failed.special, SpecialEvidence::None);
 
         for raw in [VecDeque::new(), VecDeque::from([vec![1, 0, 0, 0]])] {
             let fallback = observed(Fake {
                 fills: [Err(libc::ENOTSUP)].into(),
                 raw,
                 fallback: Some(stat()),
-                stat_fifo: true,
+                stat_special: SpecialEvidence::Fifo,
                 ..Fake::default()
             });
-            assert_eq!(fallback.pipe, PipeEvidence::Fifo);
+            assert_eq!(fallback.special, SpecialEvidence::Fifo);
             assert_eq!(fallback.meta, meta);
         }
     }
@@ -956,31 +976,36 @@ mod tests {
 
     #[test]
     fn repeated_names_corroborate_fifo_observations_on_rewind() {
-        use PipeEvidence::{Fifo, Unverified};
+        use SpecialEvidence::{Fifo, Socket, Unverified};
 
         let mut pipe = Spec::file(b"p", 42, 0, 0);
         pipe.objtype = a::VFIFO;
         let meta = a::parse_first(&buffer(&[pipe.clone()])).unwrap().0.meta;
         let mut socket = pipe.clone();
-        socket.objtype = 6;
+        socket.objtype = a::VSOCK;
         let mut regular = pipe.clone();
         regular.objtype = 1;
 
-        for (first, observed, stat_fifo, expected) in [
-            (&pipe, Some(Ok(meta)), true, Fifo),
-            (&pipe, Some(Ok(Meta { atime: 8, ..meta })), true, Fifo),
-            (&pipe, Some(Ok(meta)), false, Unverified),
-            (&socket, Some(Ok(meta)), true, Unverified),
-            (&regular, Some(Ok(meta)), true, Unverified),
-            (&pipe, Some(Ok(Meta { ino: 22, ..meta })), true, Unverified),
-            (&pipe, Some(Ok(Meta { nlink: 2, ..meta })), true, Unverified),
+        for (first, observed, stat_special, expected) in [
+            (&pipe, Some(Ok(meta)), Fifo, Fifo),
+            (&pipe, Some(Ok(Meta { atime: 8, ..meta })), Fifo, Fifo),
+            (&pipe, Some(Ok(meta)), SpecialEvidence::None, Unverified),
+            (&socket, Some(Ok(meta)), Fifo, Unverified),
+            (&socket, Some(Ok(meta)), Socket, Socket),
+            (&socket, None, SpecialEvidence::None, Unverified),
+            (&socket, Some(Ok(meta)), SpecialEvidence::None, Unverified),
+            (&pipe, Some(Ok(meta)), Socket, Unverified),
+            (&regular, Some(Ok(meta)), Socket, Unverified),
+            (&regular, Some(Ok(meta)), Fifo, Unverified),
+            (&pipe, Some(Ok(Meta { ino: 22, ..meta })), Fifo, Unverified),
+            (&pipe, Some(Ok(Meta { nlink: 2, ..meta })), Fifo, Unverified),
             (
                 &pipe,
                 Some(Err(FsError::os(SysOp::Lstat, libc::ENOENT))),
-                false,
+                SpecialEvidence::None,
                 Unverified,
             ),
-            (&pipe, None, false, Unverified),
+            (&pipe, None, SpecialEvidence::None, Unverified),
         ] {
             let src = Fake {
                 fills: [Ok(vec![first.clone()]), Err(libc::ENOTSUP)].into(),
@@ -990,7 +1015,7 @@ mod tests {
                         .map(|r| (pipe.name.clone(), r))
                         .collect(),
                 ),
-                stat_fifo,
+                stat_special,
                 ..Fake::default()
             };
             let (l, err) = drain(src, 1);
@@ -1004,7 +1029,7 @@ mod tests {
                 .meta;
             assert_eq!(e.meta, original);
             assert_eq!(e.error, None);
-            assert_eq!(e.pipe, expected);
+            assert_eq!(e.special, expected);
             let discarded: Vec<_> = observed
                 .and_then(Result::ok)
                 .filter(|_| expected == Unverified)
@@ -1051,8 +1076,8 @@ mod tests {
             assert_eq!(rows.len(), 3);
             assert_eq!(rows[0].error.unwrap().class, ErrClass::Vanished);
             assert_eq!(rows[0].meta.ino, 0);
-            assert_eq!(rows[1].pipe, PipeEvidence::Fifo);
-            assert_eq!(rows[2].pipe, PipeEvidence::Fifo);
+            assert_eq!(rows[1].special, SpecialEvidence::Fifo);
+            assert_eq!(rows[2].special, SpecialEvidence::Fifo);
             let m = rows[1].meta;
             assert_eq!((m.nlink, m.allocated), (1, 512));
 
@@ -1093,7 +1118,7 @@ mod tests {
                             name,
                             stat_meta(73, 0, 0, Kind::Other),
                             None,
-                            PipeEvidence::Fifo,
+                            SpecialEvidence::Fifo,
                         );
                     }
                 }
@@ -1108,7 +1133,7 @@ mod tests {
                 assert!(
                     out.entries()[..2]
                         .iter()
-                        .all(|e| e.pipe == PipeEvidence::Fifo)
+                        .all(|e| e.special == SpecialEvidence::Fifo)
                 );
             }
         }

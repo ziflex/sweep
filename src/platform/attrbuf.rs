@@ -13,7 +13,7 @@
 //! relative to the reference itself. Fields are 4-byte aligned, so 8-byte
 //! values are read with `from_ne_bytes`, never through typed pointers.
 
-use super::{Kind, Meta, PipeEvidence};
+use super::{Kind, Meta, SpecialEvidence};
 
 // Values from <sys/attr.h> (macOS SDK). Duplicated here so the parser builds
 // on every platform; `darwin::bulk` asserts they match `libc`.
@@ -43,6 +43,7 @@ pub const DIR_MNTSTATUS_MNTPOINT: u32 = 0x1;
 const VREG: u32 = 1;
 const VDIR: u32 = 2;
 const VLNK: u32 = 5;
+pub(crate) const VSOCK: u32 = 6;
 pub(crate) const VFIFO: u32 = 7;
 
 /// Attributes requested by sweep, per group.
@@ -62,7 +63,7 @@ pub const REQ_DIR: u32 =
 pub const REQ_FILE: u32 =
     ATTR_FILE_LINKCOUNT | ATTR_FILE_TOTALSIZE | ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH;
 
-// The same comparison fields establish a complete FIFO observation
+// The same comparison fields establish a complete FIFO or socket observation
 // and corroborate an explicitly reported Unix epoch.
 pub(crate) const COMPARISON_COMMON: u32 = ATTR_CMN_RETURNED_ATTRS
     | ATTR_CMN_NAME
@@ -202,13 +203,13 @@ pub fn parse<'a>(
 pub(crate) fn parse_observed<'a>(
     buf: &'a [u8],
     count: usize,
-    mut accept: impl FnMut(BulkEntry<'a>, PipeEvidence),
+    mut accept: impl FnMut(BulkEntry<'a>, SpecialEvidence),
 ) -> Result<(), Malformed> {
     let mut remaining = buf;
 
     for _ in 0..count {
-        let (row, tail, pipe) = parse_first(remaining)?;
-        accept(row, pipe);
+        let (row, tail, special) = parse_first(remaining)?;
+        accept(row, special);
         remaining = tail;
     }
     Ok(())
@@ -216,7 +217,9 @@ pub(crate) fn parse_observed<'a>(
 
 /// The single-name lookup also consumes this format. It needs no heap buffer
 /// for a list of one entry at each step.
-pub(crate) fn parse_first(buf: &[u8]) -> Result<(BulkEntry<'_>, &[u8], PipeEvidence), Malformed> {
+pub(crate) fn parse_first(
+    buf: &[u8],
+) -> Result<(BulkEntry<'_>, &[u8], SpecialEvidence), Malformed> {
     let len_bytes = buf
         .first_chunk::<4>()
         .ok_or(Malformed("entry header past end"))?;
@@ -227,12 +230,12 @@ pub(crate) fn parse_first(buf: &[u8]) -> Result<(BulkEntry<'_>, &[u8], PipeEvide
     let (entry, tail) = buf
         .split_at_checked(len)
         .ok_or(Malformed("entry past end of buffer"))?;
-    let (row, pipe) = parse_entry(entry)?;
+    let (row, special) = parse_entry(entry)?;
 
-    Ok((row, tail, pipe))
+    Ok((row, tail, special))
 }
 
-fn parse_entry(entry: &[u8]) -> Result<(BulkEntry<'_>, PipeEvidence), Malformed> {
+fn parse_entry(entry: &[u8]) -> Result<(BulkEntry<'_>, SpecialEvidence), Malformed> {
     let mut c = Cursor { buf: entry, pos: 4 };
     let returned = [c.u32()?, c.u32()?, c.u32()?, c.u32()?, c.u32()?];
     let cmn = returned[0];
@@ -370,22 +373,26 @@ fn parse_entry(entry: &[u8]) -> Result<(BulkEntry<'_>, PipeEvidence), Malformed>
         returned,
     };
 
-    // A partial record going to stat need only identify a pipe without
-    // contradictions. A record used directly needs every comparison field.
-    let pipe = if objtype != VFIFO || errno != 0 {
-        PipeEvidence::None
+    // A partial record going to stat must agree on the type it reports.
+    // A record used directly needs every comparison field.
+    let special = if !matches!(objtype, VFIFO | VSOCK) || errno != 0 {
+        SpecialEvidence::None
     } else if dir == 0
         && (file & ATTR_FILE_DATALENGTH == 0 || data_length.is_some())
         && (check(&row) == Verdict::NeedStat
             || (cmn & COMPARISON_COMMON == COMPARISON_COMMON
                 && file & COMPARISON_FILE == COMPARISON_FILE))
     {
-        PipeEvidence::Fifo
+        if objtype == VSOCK {
+            SpecialEvidence::Socket
+        } else {
+            SpecialEvidence::Fifo
+        }
     } else {
-        PipeEvidence::Unverified
+        SpecialEvidence::Unverified
     };
 
-    Ok((row, pipe))
+    Ok((row, special))
 }
 
 /// Synthetic `getattrlistbulk` buffers laid out the way the kernel does,
@@ -678,16 +685,22 @@ mod tests {
 
         let (m, pipe) = observe(&spec);
         assert_eq!((m.kind, m.mode, m.mode_missing), (Kind::Other, 0, false));
-        assert_eq!(pipe, PipeEvidence::Fifo);
+        assert_eq!(pipe, SpecialEvidence::Fifo);
 
-        // Block and character devices, sockets, whiteouts and unknown
+        let socket = Spec {
+            objtype: VSOCK,
+            ..spec.clone()
+        };
+        assert_eq!(observe(&socket), (m, SpecialEvidence::Socket));
+
+        // Block and character devices, whiteouts and unknown
         // vnode types all share the same public reporting category.
-        for objtype in [3, 4, 6, 8, 99] {
+        for objtype in [3, 4, 8, 99] {
             let other = Spec {
                 objtype,
                 ..spec.clone()
             };
-            assert_eq!(observe(&other), (m, PipeEvidence::None));
+            assert_eq!(observe(&other), (m, SpecialEvidence::None));
         }
 
         for bit in [
@@ -699,13 +712,17 @@ mod tests {
             let mut missing = spec.clone();
             missing.cmn &= !bit;
             assert!(matches!(verdict(&missing), Verdict::Complete(_)));
-            assert_eq!(observe(&missing).1, PipeEvidence::Unverified);
+            assert_eq!(observe(&missing).1, SpecialEvidence::Unverified);
+            missing.objtype = VSOCK;
+            assert_eq!(observe(&missing).1, SpecialEvidence::Unverified);
         }
 
         for bit in [ATTR_FILE_LINKCOUNT, ATTR_FILE_DATALENGTH] {
             let mut missing = spec.clone();
             missing.file &= !bit;
-            assert_eq!(observe(&missing).1, PipeEvidence::Unverified);
+            assert_eq!(observe(&missing).1, SpecialEvidence::Unverified);
+            missing.objtype = VSOCK;
+            assert_eq!(observe(&missing).1, SpecialEvidence::Unverified);
         }
 
         assert_eq!(
@@ -714,16 +731,18 @@ mod tests {
                 ..spec.clone()
             })
             .1,
-            PipeEvidence::Unverified
+            SpecialEvidence::Unverified
         );
         spec.times[0] = (0, 0);
         assert!(!observe(&spec).0.epoch_birth);
         spec.errno = 5;
-        assert_eq!(observe(&spec).1, PipeEvidence::None);
+        assert_eq!(observe(&spec).1, SpecialEvidence::None);
+        spec.objtype = VSOCK;
+        assert_eq!(observe(&spec).1, SpecialEvidence::None);
         spec.errno = 0;
         spec.cmn &= !ATTR_CMN_OBJTYPE;
         assert_eq!(verdict(&spec), Verdict::NeedStat);
-        assert_eq!(observe(&spec).1, PipeEvidence::None);
+        assert_eq!(observe(&spec).1, SpecialEvidence::None);
     }
 
     #[test]

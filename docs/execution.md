@@ -125,8 +125,8 @@ their specific reasons. A missing enclosing identity names the directory
 when recorded, or identifies a gap above the materialized tree.
 
 A completed pass can return either a request or grouped diagnostics. Only
-the latter can offer **Review remaining**, and only when independent
-entries remain. Sweep refuses to split a request on interruption,
+the latter can offer **Review remaining**, and only when eligible siblings
+or independent marks remain. Sweep refuses to split a request on interruption,
 cancellation, invalid state, worker loss or ambiguous overlap.
 This includes a provider panic recorded in the selected scope
 even below another blocker. It also includes a marked entry whose parent
@@ -139,11 +139,17 @@ For an otherwise valid group, the worker checks the recorded mode of
 each directory that would lose a child. No write bits (`mode & 0o222 == 0`)
 on the immediate parent block the whole mark. Within a marked tree,
 keep each outermost such directory, everything below it and each ancestor
-up to the mark. Offer the maximal complete sibling subtrees and individual
-files or links alongside them. Nested marks cannot reintroduce skipped
-entries. A file's own mode and an empty directory's own mode do not
-trigger this check. Missing modes stay unknown. A different blocker
-anywhere in the group still excludes the whole group.
+up to the mark. A file's own mode and an empty directory's own mode do
+not trigger this check. Missing modes stay unknown.
+
+Also keep each [verified Unix socket](#unix-sockets) and every enclosing
+directory through the mark. Record shared parents once. Starting at the
+mark, descend only along retained paths and stop at each read-only subtree.
+Offer each other child once as a complete subtree or an individual eligible
+entry, including hidden names. Nested marks cannot reintroduce a kept
+entry. Check the entire group first. Any stronger blocker, even below a
+read-only folder, excludes the whole group. A direct socket mark and a
+tree with only retained paths contribute no roots.
 
 The check can also keep a folder whose contents could be deleted. On macOS
 an ACL entry that allows `delete` on an item or `delete_child` on its folder
@@ -153,8 +159,10 @@ folder, change its mode outside Sweep and rescan.
 
 Pressing `s` replaces ordinary marks with the remaining roots and marks
 through the normal revision and accounting update. A fresh worker job
-recomputes the request, totals and warnings for exactly those marks from
-the same scan. The selection records each split folder with the marks
+recomputes the roots, operation order, totals and warnings for exactly
+those marks from the same scan. The prompt shows each root and, when it
+contains descendants, the full deletion order. It starts on **Cancel**.
+The selection records each split folder with the marks
 that replace it. Preparation keeps the original home identity, enclosing
 path, temporary directory and root alias checks for it. Dispatch refuses a selection that
 does not name the same split folders. Only the reduced marks can supply
@@ -240,6 +248,33 @@ A consumed step can unlink just that raw name in the verified parent,
 without `REMOVEDIR`. See [Darwin unlinkat](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/unlink.2#L50-L91)
 and [Linux unlinkat](https://man7.org/linux/man-pages/man2/unlink.2.html).
 Other names of that pipe survive unless included in the review.
+
+### Unix sockets
+
+Local programs may use a Unix socket name to communicate. Sweep keeps the
+name whether a listener is present or the process has exited. It never
+connects, opens the endpoint, inspects traffic or infers ownership from
+the path. A direct mark always fails preparation. Only a **new** review
+of eligible siblings can proceed. The socket and its parents have no
+positions in that operation order.
+
+Require the same complete no-follow observation and consistent identities
+as for [pipes](#named-pipes), with `VSOCK` in a successful Darwin bulk row,
+`S_IFSOCK` from Darwin stat, or returned `STATX_TYPE` and `S_IFSOCK` on
+Linux. A name, zero length, directory hint or public `other` kind cannot
+justify splitting a mark. A missing comparison field or conflict between
+observations, including FIFO versus socket, leaves the affected group
+blocked. A live replacement detected at binding receives no call. Newly
+arrived names cannot join the confirmed request.
+
+**Evidence still missing for socket removal.** A directory entry says
+nothing about which service expects the name, whether clients may reconnect
+or how to restore communication. Even a failed connection or a quiet process
+check could race a restart. Any separate proposal to remove socket names
+would need evidence of ownership, coordination with the programs using or
+recreating the name, a recovery procedure and a way to control replacement
+between the last check and removal on each filesystem. The existing
+[name race](#residual-risks) still applies to confirmed siblings.
 
 ## Epoch creation times
 
@@ -348,7 +383,7 @@ protected `/private/etc`. Applied on Linux, that table would allow
 | Core system trees | Reject `/System`, `/bin`, `/sbin`, `/dev`, `/private/etc`, `/private/var` and their descendants, with the single exception below. Reject `/usr` and descendants except the `/usr/local` branch. |
 | Temporary directory | Only strict descendants of [this account’s verified temporary directory](#verified-macos-temporary-directory) can qualify under `/private/var`. Protect the directory itself, its ancestors, other accounts, sibling `C` and `0` trees, lookalikes and `/private/var/tmp`. |
 | Containers and system aliases | Reject `/`, `/Users`, `/Volumes`, `/Library`, `/Applications`, `/opt`, `/private`, `/private/tmp`, `/usr/local`, `/etc`, `/var` and `/tmp` themselves. Resolve scanned parents only by their verified spelling. |
-| Objects | Regular files, directories, symbolic links themselves and [verified named pipes](#named-pipes) are supported. Sockets, devices, whiteouts and unknown objects block the affected group. |
+| Objects | Regular files, directories, symbolic links themselves and [verified named pipes](#named-pipes) are supported. Keep [Unix sockets](#unix-sockets) and their enclosing directories. Devices, whiteouts and unknown objects block the affected group. |
 
 **Linux**
 
@@ -381,8 +416,8 @@ synced data, application state and private documents. Neither a successful check
 deletion is advisable. There is no process exclusion or synchronization
 with another machine. Review the [residual risks](#residual-risks) before confirming.
 
-A special object such as a socket can block a whole folder. Selecting an
-individual supported sibling remains possible in an eligible location.
+An unsupported device can block a whole folder. Selecting an individual
+supported sibling remains possible in an eligible location.
 The snapshot cannot establish current identity, membership or effective
 permissions. Mode bits alone cannot resolve ownership, group membership
 or ACLs. An access failure during inspection always stops execution.
@@ -871,12 +906,16 @@ The gate substitutes a FIFO, file, symlink, socket or ancestor. Only the
 first operation has run when verification stops.
 
 `execute::fixtures::interactive_review_remaining` uses both readers in the
-same sandbox. A nested socket blocks one group, including its FIFO.
-After `s` the test checks that only the independent folder, its pipe
-and its regular file are removed. It checks all skipped entries, the
-sentinel, replay and refresh. The supervisor leaves closed Unix socket
-names in the disposable writable area before starting the sandbox.
-The child needs no socket creation permission.
+same sandbox. The [mixed case](../tests/support/pipes.rs) keeps a socket
+and both parents. The three revised roots cover five operations, including
+a hidden file and two pipes. Check the sentinel, replay and refresh.
+`interactive_socket_review` runs the [shared native cases](../tests/support/sockets.rs)
+with both readers. They cover cancellation, exact order, narrower manual
+marks, an unreadable subtree, replacement by a socket and a newly arrived
+child. The supervisor leaves closed Unix socket names in the disposable
+writable area before starting the sandbox. The child needs no socket
+creation permission. The [Explorer tests](../src/tui/sweep/tests/remaining/sockets.rs)
+also gate refresh cancellation, failure and retry.
 `permission_and_unsupported_object` also uses both readers to keep a nested
 `0555` folder, remove its sibling and refuse a split account home twice, before
 and after the refresh.
@@ -981,7 +1020,8 @@ is never a scan root. No probes or fixture grants enter the executable.
 The bulk smoke case includes an epoch folder containing a hard link, a
 hidden file and a symlink. A second confined session exercises the
 [ten-entry denial](#verified-permission-denials) with the production
-account checks, Selection and `V`. The `fstatat` case removes an explicitly
+account checks, Selection and `V`. A third holds a listening socket through
+review, cancellation, confirmation and replay. The `fstatat` case removes an explicitly
 requested epoch directory and checks the surviving scope.
 The supervisor reads the current terminal screen, checks the filesystem
 independently and verifies the sentinel and terminal restoration. A failed
@@ -1032,7 +1072,8 @@ cases use a synthetic account home with the real account checks.
 | `direct_roots_verify_parent_before_first_effect` | A direct root's parent is verified before any effect. |
 | `wide_tree_and_deterministic_order` | 1,032 operations across 1,024 leaves in deterministic order. |
 | `later_replacement_keeps_confirmed_prefix_and_unattempted_suffix` | A later replacement stops the explorer's operation with the exact confirmed prefix. |
-| `interactive_changed_ancestor`, `interactive_review_remaining` | The real explorer with the Linux provider: an ancestor change after preview, and a socket-blocked group with **Review remaining**. Only the independent folder and its contents, including a FIFO, are removed. Check skipped rows and `V` replay. |
+| `interactive_changed_ancestor`, `interactive_review_remaining` | An ancestor change after preview, then a mixed review of three roots and five operations including a hidden file and two FIFOs. Check the retained socket and parents, sentinel and `V` replay. |
+| `interactive_socket_review` | The [same cases as Darwin](../tests/support/sockets.rs) under Landlock, including manual narrowing, stronger refusal, a new child and a file replaced by a socket after review. |
 | `interactive_native_sweep` | Overlapping marks (folder, hidden child, file, symlink, hard link), a default Cancel and a change after preview rejected before mutation. All five marks survive refresh. A new confirmation removes the entries. Names, inodes, link counts and contents are checked on disk. |
 
 ### Linux mount fixtures
@@ -1136,6 +1177,8 @@ are unchanged. A second confined session exercises the
 [ten-entry denial](#verified-permission-denials) with the same production
 checks as on macOS. It verifies the report and replay, the surviving
 folder mark, the retained identities and the original controls on disk.
+A third session checks the [listening socket case](../tests/support/socket_pty.rs)
+with a fresh confirmation, three removals, refresh and replay.
 
 ### Tested Linux hosts
 
