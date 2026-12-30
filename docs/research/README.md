@@ -1,5 +1,9 @@
 # Storage research
 
+[APP.0 · Application discovery and storage attribution](app0/README.md)
+compares measured bundles and files, ambiguous data associations and gaps
+in coverage on macOS and Linux. It includes native fixture results and replay.
+
 The [Linux feasibility study](linux/README.md) and [explorer comparison](linux/EXPLORER.md)
 record historical recommendations before native Linux support. See
 [project status](../../README.md#status-and-contributing) for current targets
