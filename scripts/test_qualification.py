@@ -11,7 +11,6 @@ import unittest
 import yaml
 
 import homebrew_evidence as evidence
-import release_gate as gate
 from release_archive import TARGETS
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -64,6 +63,7 @@ class Routing(unittest.TestCase):
 
     def test_trusted_formula_diff_or_native_fallback_and_draft_to_ready(self):
         formula = ci["formula"]
+        self.assertEqual(formula["name"], "Homebrew formula review")
         self.assertEqual(formula["permissions"], {"actions": "read", "attestations": "read",
                                                  "contents": "read", "pull-requests": "read"})
         self.assertEqual(formula["if"], "github.event_name == 'pull_request' && "
@@ -94,7 +94,9 @@ class Routing(unittest.TestCase):
         self.assertEqual(edges(ci), {
             "formula": None, "linux": "formula", "macos": ["formula", "linux"],
             "deny": ["formula", "macos"], "asan-linux": "formula",
-            "miri": ["formula", "asan-linux"], "qualify": ["deny", "miri"],
+            "miri": ["formula", "asan-linux"],
+            "passed": ["linux", "macos", "asan-linux", "deny", "miri"],
+            "qualify": ["deny", "miri", "passed"],
         })
         self.assertEqual(edges(release), {"tag": None, "qualify": "tag", "draft": ["tag", "qualify"]})
         self.assertEqual(edges(qualify), {
@@ -114,19 +116,29 @@ class Routing(unittest.TestCase):
         self.assertEqual(package["strategy"]["max-parallel"], "${{ inputs.max-parallel }}")
         self.assertEqual(qualify["package"]["with"]["max-parallel"], "2")
 
-    def test_gate_matches_the_expanded_main_checks(self):
-        ordinary = [ci[key]["name"] for key in ("macos", "asan-linux", "deny")]
-        ordinary.append(ci["miri"]["name"].split("'")[-2])
-        ordinary.extend(ci["linux"]["name"].replace("${{ matrix.arch }}", leg["arch"])
-                        for leg in ci["linux"]["strategy"]["matrix"]["include"])
-        self.assertCountEqual(ordinary, gate.ORDINARY)
-        rehearsal = [qualify[key]["name"].replace("${{ github.ref }}", MAIN)
-                     for key in ("transfer", "asan", "draft")]
-        for job, prefix in ((qualify["homebrew"], ""), (package, qualify["package"]["name"] + " / ")):
-            rehearsal.extend(prefix + job["name"].replace("${{ matrix.target }}", leg["target"])
-                             for leg in job["strategy"]["matrix"]["include"])
-        self.assertCountEqual([ci["qualify"]["name"] + " / " + name for name in rehearsal],
-                              gate.REHEARSAL)
+    def test_only_main_source_runs_report_ci_passed(self):
+        passed = ci["passed"]
+        self.assertEqual(passed["name"], "CI passed")
+        self.assertEqual(passed["if"], "always() && github.ref == 'refs/heads/main' && "
+                         "(github.event_name == 'push' || github.event_name == 'schedule' || "
+                         "github.event_name == 'workflow_dispatch')")
+        self.assertEqual(passed["runs-on"], "ubuntu-latest")
+        self.assertNotIn("secrets", json.dumps(passed))
+        step, = passed["steps"]
+        self.assertEqual(step["shell"], "bash")
+        self.assertNotIn("if", step)
+        self.assertEqual(step["env"], {"NEEDS": "${{ toJSON(needs) }}"})
+
+    def test_both_linux_architectures_and_all_native_rehearsals_are_mandatory(self):
+        matrix = ci["linux"]["strategy"]["matrix"]
+        self.assertEqual(set(matrix), {"include"})
+        self.assertCountEqual([(leg["arch"], leg["runner"], leg["uname"]) for leg in matrix["include"]],
+                              [("x86-64", "ubuntu-latest", "x86_64"),
+                               ("arm64", "ubuntu-26.04-arm", "aarch64")])
+        for job in (qualify["homebrew"], package):
+            matrix = job["strategy"]["matrix"]
+            self.assertEqual(set(matrix), {"include"})
+            self.assertCountEqual([leg["target"] for leg in matrix["include"]], TRIPLES)
 
     def test_publication_history_names_match_the_workflows(self):
         # Actions uses the job ID when no display name is given. Called
@@ -220,6 +232,23 @@ class Fragments(unittest.TestCase):
     def setUp(self):
         self.lab = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.output = self.lab / "output"
+
+    def test_ci_passed_checks_each_prerequisite_even_when_both_chains_end_green(self):
+        step, = ci["passed"]["steps"]
+        success = {key: {"result": "success"} for key in ci["passed"]["needs"]}
+        self.assertEqual(shell(step, self.lab, NEEDS=json.dumps(success)).returncode, 0)
+        for key in success:
+            for result in ("failure", "skipped", "cancelled", None):
+                with self.subTest(job=key, result=result):
+                    needs = success.copy()
+                    if result is None:
+                        del needs[key]
+                    else:
+                        needs[key] = {"result": result}
+                    status = shell(step, self.lab, NEEDS=json.dumps(needs))
+                    self.assertNotEqual(status.returncode, 0)
+                    self.assertIn(key.encode(), status.stdout)
+                    self.assertIn((result or "missing").encode(), status.stdout)
 
     def test_bad_version_or_missing_or_malformed_certificate_stops_tag(self):
         (self.lab / "Cargo.toml").write_text('[package]\nversion = "1.2.3"\n')

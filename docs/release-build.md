@@ -526,30 +526,35 @@ backup or undo.
 
 ## CI and release qualification
 
-[CI](../.github/workflows/ci.yml) checks the source. Full runs also call
-[Qualification](../.github/workflows/qualify.yml), the same read-only
-workflow that [Release](../.github/workflows/release.yml) requires on the
-tagged commit. The table compares one successful first attempt before
-and after moving Homebrew into packaging. It counts the jobs that use
-runners, excluding skips and reusable workflow callers.
+[CI](../.github/workflows/ci.yml) checks the source. On `main`, **CI passed**
+requires both Linux architectures, macOS, Linux ASan, cargo-deny and full
+Miri. Scheduled and manual runs also rehearse
+[Qualification](../.github/workflows/qualify.yml), the read-only workflow
+that [Release](../.github/workflows/release.yml) runs afresh on the tag.
+
+The table counts runner jobs on a successful first attempt, excluding
+skips and reusable workflow callers. **CI passed** adds one Ubuntu job
+to each push, scheduled run and manual run on `main`.
 
 | Event | Total jobs | macOS jobs | Work |
 | --- | --- | --- | --- |
-| Ordinary PR to `main` | 7 → 7 | 1 → 1 | Formula review, both Linux architectures, macOS, Linux ASan, cargo-deny and Miri. Drafts check Miri discovery. Ready PRs run Miri, including when marked ready without a push. |
-| Verified formula-only PR | 3 → 3 | 0 → 0 | [Trusted review](#what-automation-checks) and both Linux check names. An uncertain diff takes the ordinary path. |
-| Push to `main` | 6 → 6 | 1 → 1 | Full Miri and source-crate checks on all three platforms. Each commit keeps its own run. |
-| Nightly on `main` or manual CI | 15 → 15 | 4 → 4 | Full CI, two-version upgrades and package qualification with simulated draft. Nightly runs at 04:23 UTC and may be delayed. |
-| Pushed stable tag | 11 → 8 | 3 → 2 | Gate, transfer selection, macOS ASan, three package jobs with native installs, simulation and attested draft. |
-| Pushed prerelease tag | 11 → 11 | 3 → 3 | Keeps the private upgrade rehearsal. No stable formula proposal. |
-| Stable publication or new manual Homebrew run | 5 → 1 | 1 → 0 | Verify all four public files and reconcile the formula PR on Ubuntu x86-64. |
+| Ordinary PR to `main` | 7 | 1 | Formula review, both Linux architectures, macOS, Linux ASan, cargo-deny and Miri. Drafts check Miri discovery. Ready PRs run Miri, including when marked ready without a push. |
+| Verified formula-only PR | 3 | 0 | [Trusted review](#what-automation-checks) and both Linux check names. An uncertain diff takes the ordinary path. |
+| Push to `main` | 7 | 1 | Source checks, including source-crate checks on all three platforms, then **CI passed**. Each commit keeps its own run. |
+| Nightly or manual CI on `main` | 16 | 4 | Same as a push, then two-version upgrades and package qualification with simulated draft. Nightly runs at 04:23 UTC and may be delayed. |
+| Manual CI on another branch | 15 | 4 | Source checks and records-only rehearsal. Skips **CI passed**. |
+| Pushed stable tag | 8 | 2 | Gate, transfer selection, macOS ASan, three package jobs with native installs, simulation and attested draft. |
+| Pushed prerelease tag | 11 | 3 | Keeps the private upgrade rehearsal. No stable formula proposal. |
+| Stable publication or new manual Homebrew run | 1 | 0 | Verify all four public files and reconcile the formula PR on Ubuntu x86-64. |
 
 A retry of the single Homebrew job checks the public files again. It needs
-no build or native install. Previously, a partial retry could also use one
-runner if only the proposal had failed. Formula PR CI and the separate
+no build or native install. Formula PR CI and the separate
 [crates.io workflow](crates.md) are outside the publication count.
 
 A newer PR run supersedes its predecessor. CI runs Linux → macOS → cargo-deny
-alongside Linux ASan → Miri. Full runs join those chains before qualification.
+alongside Linux ASan → Miri. Each chain can continue after a failure, so
+**CI passed** checks every prerequisite directly when the chains join.
+Rehearsals wait for both chains even when the aggregate is skipped.
 Qualification runs at most one private upgrade alongside macOS ASan. Stable
 tags skip that upgrade matrix. Once both paths finish, at most two package
 jobs run together. The two-runner limit is per run, including called workflows.
@@ -560,21 +565,17 @@ completed jobs on like events and attempts, summing start-to-finish times
 per runner type. Record waiting time separately. Job counts alone cannot
 predict minutes or billing.
 
-Check branch protection and rulesets for old macOS ASan, Homebrew
-rehearsal, package or draft contexts. They do not run on ordinary PRs.
-Keep the native checks, formula review and [full Miri](miri.md) requirements.
-To restore the old frequency, add the shared macOS ASan job back to ordinary
-PRs with the same formula exclusion, and call full qualification on pushes
-to `main` too. Allow encrypted main pushes in the transfer selector, require
-the rehearsal jobs for push evidence in the gate and update the graph tests.
-Remove the nightly trigger only after verifying the replacements. Keep
-fresh tag qualification and the writer dependencies throughout.
+Keep the native checks, formula review and [full Miri](miri.md) requirements
+for PRs. **CI passed**, macOS ASan, Homebrew rehearsal, package and draft
+jobs do not run on ordinary PRs.
 
 ## Unsigned GitHub release
 
 Before tagging, confirm distribution approval, including the
-[C library startup code](#c-library-startup-code), and complete a
-[rehearsal with encrypted packages](#rehearsing-a-draft) on `main`.
+[C library startup code](#c-library-startup-code), and check
+[package transfer](#package-transfer). One successful push, scheduled run
+or manual run of CI on `main` for the intended commit suffices. A separate
+[rehearsal](#rehearsing-a-draft) is optional.
 
 1. Push a new version tag such as `v0.2.0` on the reviewed commit. It must
    match `v` followed by the package version in `Cargo.toml`. The commit
@@ -583,12 +584,12 @@ Before tagging, confirm distribution approval, including the
 2. The [release workflow](../.github/workflows/release.yml) checks the tag
    and runs the [tag gate](../scripts/release_gate.py). The gate fetches
    `main`, requires the tagged commit in its history, and asks GitHub for
-   a completed, successful CI run of that exact commit on `main` in which
-   both Linux legs, macOS, Linux ASan, cargo-deny and full Miri passed
-   in one attempt. A manual CI run on `main` must also have its complete
-   rehearsal. A nightly run cannot satisfy the gate. The PR-only formula
-   review and the push's unused qualification call may be skipped.
-   The certificate must be present and readable before builds start.
+   a completed, successful run of this repository's `ci.yml` on `main`
+   for that exact SHA. Its current attempt must have exactly one completed,
+   successful **CI passed** job for the same run and SHA. GitHub can carry
+   successes forward on a retry. A failed rehearsal disqualifies that run
+   alone. Release prints the accepted attempt's URL. The transfer
+   certificate must be present and readable before builds start.
 3. On that SHA, even if `main` advances, require macOS ASan and three
    [package jobs](../.github/workflows/package.yml). Each read-only job builds
    once with the same `--package` command as the [local rehearsal](#local-package-rehearsal).
@@ -730,22 +731,39 @@ key grants no signing identity or distribution approval.
 
 ### Recovering from a failure
 
+If **tag** reports `no successful CI run`, check the SHA and the listed
+attempts under **Actions → CI**. No package builds have started.
+
+- **CI pending.** Wait for a successful run on that commit. If any eligible
+  run has already succeeded, retry only the failed **Release** job.
+- **Failed or cancelled CI check.** For a runner problem, choose **Re-run
+  failed jobs** in CI or re-run the affected job and its dependents. For
+  example, retrying macOS repeats cargo-deny and **CI passed** while GitHub
+  retains successful Linux, Linux ASan and Miri results. Wait for the whole
+  run, including any rehearsal, to succeed. Then retry **Release** if it
+  already stopped. A source fix needs a new tested commit and version tag.
+- **Missing, skipped or duplicate CI passed.** Inspect the workflow and its
+  prerequisites at the tagged SHA. A green summary alone is insufficient.
+  Use a qualifying run of that SHA on `main`. A manual run on a newer tip
+  cannot qualify an older commit. Existing tags keep their original gate.
+- **GitHub API error or incomplete listing.** Check Actions access and retry
+  **Release** once GitHub can report the complete results. There is no
+  reason to repeat successful source checks.
+
 If **draft** is skipped, start with **tag**, then open **qualify**. Inspect
 macOS ASan, all three package legs and the simulation. On stable tags expect
 one **Test Homebrew** step per package and a skipped private upgrade matrix.
-On prereleases require all three upgrade jobs. Check
-for cancelled jobs, empty outputs, expired artifacts and pending environment
-approvals. A green summary alone cannot authorize a draft. Re-run **all**
-jobs for incomplete CI evidence or missing outputs. GitHub copies earlier
-successes into partial retries under the new attempt number. The gate
-rejects any required job that started before the current CI attempt. Never download a nightly artifact to
-repair a tag run.
+On prereleases require all three upgrade jobs. Check for cancelled jobs,
+empty outputs, expired artifacts and pending environment approvals.
+Use only the tag run's own packages. A full retry below means **Re-run
+all jobs** in **Release**. A CI rehearsal with expired or inconsistent
+transfer artifacts also needs fresh packages if you want to repeat it.
 
 | Result | What to do |
 | --- | --- |
 | `is not on main` | Nothing was built. The tag points at a commit that `main` does not contain. Merge the change through review, then tag the merged commit under a new version, or move nothing and delete the mistaken tag. |
-| `no successful CI run` | Nothing was built. Open **Actions → CI** for that commit on `main`. Wait for a run in progress or select **Re-run all jobs** on CI. Then retry the release's failed job. A commit whose suites fail needs a fix and a new tag. |
-| Missing certificate or failed transfer | Check the certificate and matching private key, then re-run all jobs. If the draft job reports a missing key, the `package-transfer` environment does not hold it. Tags always require encrypted packages. No release was created by this run. |
+| Missing or invalid certificate at **tag** | Correct the certificate and retry the failed Release job. No package was built. |
+| Failed transfer or expired artifacts | Check the repository certificate and the matching private key in the `package-transfer` environment. After correcting a broken transfer, or if artifacts have expired, run a full retry to produce a fresh encrypted set. |
 | The draft job is not allowed to deploy | The environment's rules reject this branch or tag. Allow `main` and `v*`, then use **Re-run failed jobs** within one day. After that, re-run all jobs. |
 | The attestation step failed | No draft was created. Check that the repository allows attestations and that the job has its three write scopes, then **Re-run failed jobs**. An outage of the signing service only needs the retry. |
 | `attested files differ from the release files` | No draft was created. The two assemblies of one job disagreed, which the same inputs cannot produce. Treat the runner as compromised or broken: do not retry on it, and investigate before a new attempt. |
@@ -767,15 +785,15 @@ Select **Actions → CI → Run workflow**, choose `main` or a development
 branch and verify the run's SHA. Equivalently, run
 `gh workflow run ci.yml --repo ziflex/sweep --ref main` with the desired
 branch in place of `main`. The same rehearsal runs nightly.
-Before tagging a stable release, run full CI on the intended `main` SHA with
+
+To rehearse a stable release with real archives, choose `main` with
 [package transfer](#package-transfer) configured. Verify full Miri, both
 sanitizers and all three private upgrade jobs. In each package job on
 `macos-latest`, `ubuntu-26.04-arm` and `ubuntu-latest`, compare the **Test
 Homebrew** target and digest with the record, check the installed revision
 and successful cleanup, and require **Release draft rehearsal** to decrypt
 and assemble the real archives. A missing or mismatched key stops this run.
-An ordinary PR, a skipped job or an unrelated green run cannot supply this
-evidence. A tag still needs fresh qualification, signing and draft confirmation.
+A tag still needs fresh qualification, signing and draft confirmation.
 
 Other branches and runs without a configured certificate upload only the
 records. CI checks each record against its job digest, target, version and
@@ -789,14 +807,14 @@ calls that a real release would make, and passes the simulated release to the
 [Homebrew validation](#what-automation-checks) of every platform. It creates no tag, release or
 PR. For prereleases the simulation stops before stable-only Homebrew validation.
 
-Run `python3 -B scripts/test_release_draft.py` for the offline controls:
+Run `python3 -B scripts/test_release_draft.py` for offline controls covering
 missing, swapped, corrupted and mismatched packages, a failed package job, a
 moved tag, an existing draft and interrupted uploads.
-`python3 -B scripts/test_release_gate.py` covers the tag gate: a commit
-outside `main`, a failed, cancelled, running or foreign CI run, a skipped
-suite and a truncated answer. Run `/usr/bin/python3 -B scripts/test_qualification.py`
-with Ubuntu's `python3-yaml`, Bash, jq and OpenSSL to check workflow routing,
-job names, transfer modes and release dependencies.
+`python3 -B scripts/test_release_gate.py` checks ancestry, run and attempt
+identity, partial retries and incomplete or ambiguous results.
+Run `/usr/bin/python3 -B scripts/test_qualification.py` with Ubuntu's
+`python3-yaml`, Bash, jq and OpenSSL to check workflow routing, matrix
+coverage, **CI passed**, transfer modes and release dependencies.
 
 The gate guards against a mistaken tag. The workflow and the gate come
 from the tagged commit itself, so restricting who can create `v*` tags
@@ -1079,8 +1097,8 @@ checksum and install controls, and `python3 -B scripts/test_homebrew_pr.py`
 for bare Git remotes, simulated GitHub responses and the end-to-end
 rehearsal. The latter uses fixture archives and doubles for Homebrew,
 transfer, signing and publication. It checks the loopback bytes, job
-history, denied write, retries and read-only review. Hosted qualification
-still requires the [full rehearsal](#rehearsing-a-draft).
+history, denied write, retries and read-only review. To exercise the native
+installs on hosted runners before tagging, use the [full rehearsal](#rehearsing-a-draft).
 
 Nightly and manual **CI** and gated prerelease tags keep the two-version
 upgrade rehearsal, one platform at a time. Each disposable runner executes

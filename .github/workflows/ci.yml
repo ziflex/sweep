@@ -556,11 +556,37 @@ jobs:
           cargo "+$SWEEP_NIGHTLY" test --locked --target x86_64-unknown-linux-gnu
           --lib --test linux --test scanner --test cli
 
-  # Join both chains before starting another two runners. Rehearse even
-  # after an ordinary failure, but never on a PR or a push.
+  # Both chains continue after failures. Check every result at the join,
+  # including the whole Linux matrix, even when the last jobs succeeded.
+  passed:
+    name: CI passed
+    needs: [linux, macos, asan-linux, deny, miri]
+    if: >-
+      always() && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every source check
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        shell: bash
+        run: |
+          failed=0
+          for job in linux macos asan-linux deny miri; do
+            result=$(jq -r --arg job "$job" '.[$job].result // "missing"' <<<"$NEEDS")
+            if [[ "$result" != success ]]; then
+              echo "::error::$job reported $result"
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+  # Still wait for both chains when a branch dispatch skips CI passed.
+  # Rehearse even after an ordinary failure, but never on a PR or a push.
   qualify:
     name: Qualification
-    needs: [deny, miri]
+    needs: [deny, miri, passed]
     if: >-
       !cancelled() && (github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'schedule' && github.ref == 'refs/heads/main'))
