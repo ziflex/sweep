@@ -762,6 +762,14 @@ fn explorer(home: &Path) -> crate::tui::Harness {
 }
 
 fn explorer_for(scope: &Path, home: &Path) -> crate::tui::Harness {
+    explorer_with(scope, home, Arc::new(|_| None))
+}
+
+fn explorer_with(
+    scope: &Path,
+    home: &Path,
+    getenv: crate::tui::driver::GetEnv,
+) -> crate::tui::Harness {
     use crate::tui::{Config, DriverEnv, Harness, ScanRequest, Scope, state::Measure};
     let linux = crate::platform::Platform::Linux;
     let cfg = Config {
@@ -783,7 +791,7 @@ fn explorer_for(scope: &Path, home: &Path) -> crate::tui::Harness {
     let env = DriverEnv {
         platform: linux,
         home: home.to_owned().into(),
-        getenv: Arc::new(|_| None),
+        getenv,
         read_file: Arc::new(|_, _| Ok(crate::targets::ConfigRead::absent())),
         probe: Arc::new(|_, _, _| panic!("unexpected probe")),
         volume_of: Arc::new(mounts::volume_of),
@@ -817,6 +825,8 @@ fn confirm(t: &mut crate::tui::Harness) {
 }
 const UI_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
 
+#[path = "../../tests/support/cache_removal.rs"]
+mod cache_removal;
 #[path = "../../tests/support/continuation.rs"]
 mod continuation;
 #[path = "../../tests/support/pipes.rs"]
@@ -960,6 +970,30 @@ fn place_socket(path: &Path) {
     let name = Path::new("socket");
     drop(std::os::unix::net::UnixListener::bind(name).unwrap());
     fs::rename(name, path).unwrap();
+}
+
+#[test]
+fn interactive_application_caches() {
+    supervise(
+        "execute::linux_fixtures::interactive_application_caches",
+        |base| {
+            cache_removal::run(
+                base,
+                |home| {
+                    let redirected = home.join("redirected");
+                    let env = Arc::new(move |key: &str| {
+                        (key == "XDG_CACHE_HOME").then(|| redirected.clone().into_os_string())
+                    });
+                    let mut t = explorer_with(home, home, env);
+                    t.rt.set_application_reader(crate::tui::driver::ApplicationReader::new(
+                        crate::platform::linux::config::Native::<true>,
+                    ));
+                    t
+                },
+                place_socket,
+            );
+        },
+    );
 }
 
 #[test]

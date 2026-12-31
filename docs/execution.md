@@ -880,6 +880,23 @@ also cover spoofed `TMPDIR`, conflicting covered and separate roots,
 abandoning a blocked read, reduced review after evidence loss, surviving
 explicit roots and failed refresh. Use only the disposable fixtures for effects.
 
+`interactive_application_caches` runs the [same Explorer workflow](../tests/support/cache_removal.rs)
+with each Darwin reader and in the [Linux sandbox](#linux-confined-fixtures).
+A synthetic Toolbox declaration allows the fixture to visit a directory
+without giving Applications any way to mark or remove it. Reviewing
+a socket or its parent cannot reach Delete. The one-file case cancels
+once and confirms only `downloads/archive`. A separate Godot case
+confirms `tiles/`, checks the order `a`, `b`, then `tiles/`, and preserves
+the adjacent index, namesake, shared cache, app and settings. The
+[fixture snapshot](../tests/support/cache_snapshot.rs) compares device
+and inode, mode, regular file contents and allocated blocks independently.
+The replacement case requires zero attempts. The partial case verifies
+one removal and one denied call against a name that remains.
+[In-memory cases](../src/tui/sweep/tests/remaining/caches.rs) also check
+the five proposed operations for one or 17 sockets, selection revisions,
+hidden marks and cancellation. A [gated refresh failure](../src/tui/sweep/tests/refresh/applications.rs)
+retains the receipt through retry for both confirmed and uncertain effects.
+
 `execute::fixtures::interactive_native_sweep` runs the real explorer
 runtime, both Darwin metadata backends and the interactive issuer inside
 this same isolation. It verifies a default cancellation, a change after
@@ -1021,8 +1038,40 @@ The bulk smoke case includes an epoch folder containing a hard link, a
 hidden file and a symlink. A second confined session exercises the
 [ten-entry denial](#verified-permission-denials) with the production
 account checks, Selection and `V`. A third holds a listening socket through
-review, cancellation, confirmation and replay. The `fstatat` case removes an explicitly
-requested epoch directory and checks the surviving scope.
+review, cancellation, confirmation and replay. A fourth session follows
+the [application cache workflow](../tests/support/cache_pty.rs) below.
+The `fstatat` case removes an explicitly requested epoch directory and
+checks the surviving scope.
+
+In the fourth session on each OS, the supervisor creates a disposable
+editor declaration and holds 17 listening Unix sockets open. The release
+binary chooses **Include caches**, visits the measured Godot directory
+and marks only the archive. The supervisor compares every name before
+and after cancelling, checks for one confirmed removal, replays **V** and
+returns through **A** and **C** to check the new allocation. The plugin,
+settings, editor declaration, all directories and socket identities
+must survive. Neither the supervisor nor Sweep connects to a socket.
+
+The [read-only PTY](../tests/support/application_pty.rs) also exercises
+Help, cancellation, resizing between 40×10 and 140×30 and returning from a
+cache visit. To exercise the **same release executable** on either OS,
+compile the harness first. Building tests can change the executable at
+the default Cargo path. In a clean committed checkout, run the following
+with `jq` available.
+
+```sh
+pty=$(cargo test --locked --release --test tui_pty --no-run --message-format=json |
+  jq -r 'select(.target.name == "tui_pty" and .executable != null) | .executable')
+cargo build --locked --release
+git rev-parse HEAD
+target/release/sweep version
+"$pty" applications::
+```
+
+Compare the displayed commit prefix with the checkout before invoking
+the harness. A matching package version alone cannot identify the build.
+Use the same executable for the confined smoke test.
+
 The supervisor reads the current terminal screen, checks the filesystem
 independently and verifies the sentinel and terminal restoration. A failed
 sandbox, probe or account check fails qualification. Do not retry with a
@@ -1073,6 +1122,7 @@ cases use a synthetic account home with the real account checks.
 | `wide_tree_and_deterministic_order` | 1,032 operations across 1,024 leaves in deterministic order. |
 | `later_replacement_keeps_confirmed_prefix_and_unattempted_suffix` | A later replacement stops the explorer's operation with the exact confirmed prefix. |
 | `interactive_changed_ancestor`, `interactive_review_remaining` | An ancestor change after preview, then a mixed review of three roots and five operations including a hidden file and two FIFOs. Check the retained socket and parents, sentinel and `V` replay. |
+| `interactive_application_caches` | The [shared cache fixture](../tests/support/cache_removal.rs) with a redirected XDG cache home. Check the one-file receipt, three-operation folder, replacement and verified denial. |
 | `interactive_socket_review` | The [same cases as Darwin](../tests/support/sockets.rs) under Landlock, including manual narrowing, stronger refusal, a new child and a file replaced by a socket after review. |
 | `interactive_native_sweep` | Overlapping marks (folder, hidden child, file, symlink, hard link), a default Cancel and a change after preview rejected before mutation. All five marks survive refresh. A new confirmation removes the entries. Names, inodes, link counts and contents are checked on disk. |
 
@@ -1179,6 +1229,8 @@ checks as on macOS. It verifies the report and replay, the surviving
 folder mark, the retained identities and the original controls on disk.
 A third session checks the [listening socket case](../tests/support/socket_pty.rs)
 with a fresh confirmation, three removals, refresh and replay.
+The fourth exercises the [17-socket cache workflow](#production-release-on-a-pseudoterminal)
+with a redirected cache home and a decoy at the default path.
 
 ### Tested Linux hosts
 

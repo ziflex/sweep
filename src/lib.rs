@@ -10,6 +10,12 @@
 //! interactive Sweep can invoke the private executor. See docs/execution.md.
 
 mod applications;
+#[cfg(all(
+    test,
+    any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+))]
+#[path = "../tests/support/cache_snapshot.rs"]
+mod cache_snapshot;
 mod capacity;
 pub mod classify;
 pub mod cli;

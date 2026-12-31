@@ -1,0 +1,10 @@
+ Applications · Caches  read-only
+ Possible match · may be shared · c gaps
+ Application · Editor
+ Removal may disrupt running apps.
+ Files may reappear.
+ Path · /redirect/cache/godot
+ Measured cache · 512 B allocated
+ Logical · 4096 B
+ 0 above · 20 below
+ ↑↓ scroll · Enter · ? · Esc

@@ -16,6 +16,8 @@ pub(crate) struct Entry {
     pub dbus: bool,
     pub try_exec: bool,
     pub target: Option<String>,
+    pub godot_command: bool,
+    pub flatpak: bool,
 }
 
 impl Entry {
@@ -139,6 +141,8 @@ pub(super) fn parse(text: &str, stop: &dyn Fn() -> bool) -> Result<Option<Entry>
             "DBusActivatable" => entry.dbus = boolean(value)?,
             "TryExec" => entry.try_exec = true,
             "Exec" if literal(value) => entry.target = Some(value.into()),
+            "Exec" if value == "godot %f" => entry.godot_command = true,
+            "X-Flatpak" | "X-Flatpak-RenamedFrom" => entry.flatpak = true,
             _ => {}
         }
     }

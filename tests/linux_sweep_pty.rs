@@ -34,6 +34,10 @@ use sweep::tui::terminal::{LEAVE_ALT, PASTE_OFF, SHOW_CURSOR};
 include!("support/pty.rs");
 include!("support/release_binary.rs");
 
+#[path = "support/cache_pty.rs"]
+mod cache_pty;
+#[path = "support/cache_snapshot.rs"]
+mod cache_snapshot;
 #[path = "support/denial_pty.rs"]
 mod denial_pty;
 #[path = "support/denial_tree.rs"]
@@ -118,6 +122,12 @@ fn launch() {
         .env("TMPDIR", &wd)
         .env("TERM", "xterm-256color")
         .args(["explore", "--workers", "2", "root"]);
+    let cache = wd.join("home/redirected");
+
+    if cache.is_dir() {
+        cmd.env("XDG_CACHE_HOME", cache);
+    }
+
     // Same PID, same Landlock domain and no_new_privs across exec.
     panic!("exec failed: {}", cmd.exec());
 }
@@ -336,6 +346,9 @@ fn release_smoke() {
 
     denial_pty::run(&root, |test| run_confined(&wd, &parent, &outside, test));
     socket_pty::run(&root, |test| run_confined(&wd, &parent, &outside, test));
+    cache_pty::run(&wd.join("home"), |test| {
+        run_confined(&wd, &parent, &outside, test)
+    });
     assert_eq!(snapshot(&keep), after);
     assert_eq!(snapshot(&outside), sentinel);
     assert_eq!(names(lab.path()), lab_names);

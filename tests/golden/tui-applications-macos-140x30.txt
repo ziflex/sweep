@@ -27,4 +27,4 @@
 
 
  0 above · 0 below
- ↑↓ scroll · Enter reveal · [ ] sources · ? help · Esc back
+ ↑↓ scroll · C Caches · Enter reveal · [ ] sources · ? help · Esc back

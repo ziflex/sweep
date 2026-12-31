@@ -24,6 +24,8 @@ const PROFILE: &str = r#"
 
 include!("release_binary.rs");
 
+#[path = "cache_pty.rs"]
+mod cache_pty;
 #[path = "denial_pty.rs"]
 mod denial_pty;
 #[path = "socket_pty.rs"]
@@ -398,6 +400,8 @@ fn smoke() {
     denial_pty::run(&denial.wd.join("root"), |test| denial.run("one", test));
     let sockets = Lab::new();
     socket_pty::run(&sockets.wd.join("root"), |test| sockets.run("one", test));
+    let caches = Lab::new();
+    cache_pty::run(&caches.wd.join("root"), |test| caches.run("one", test));
 }
 
 include!("workload.rs");

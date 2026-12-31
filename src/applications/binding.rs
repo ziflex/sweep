@@ -66,7 +66,18 @@ impl Request {
     /// declaration can select a node but never supplies an OS path.
     pub(super) fn capture(scan: &ScanResult, id: NodeId, access: Access) -> Result<Self, Error> {
         let file = scan.node(id);
-        let stamp = file_stamp(file)?;
+
+        let stamp = match access {
+            Access::Verify if file.is_dir() => {
+                if file.state() != State::Scanned || file.is_fs_boundary() || !file.has_mode() {
+                    return Err(Error::Changed);
+                }
+
+                entry_stamp(file)?
+            }
+            _ => file_stamp(file)?,
+        };
+
         let parent = file.parent().ok_or(Error::Binding)?;
         let path = file.path();
         let depth = path.ancestors().skip(1).take(walk::MAX_STEPS + 1).count();
@@ -230,9 +241,15 @@ fn file_stamp(file: Node<'_>) -> Result<Meta, Error> {
         return Err(Error::Changed);
     }
 
+    entry_stamp(file)
+}
+
+// Directory observations bind identity and mode only. Their changing
+// contents are described by the scan, never reread by this job.
+fn entry_stamp(file: Node<'_>) -> Result<Meta, Error> {
     let id = file.file_id();
     walk::stamp(Meta {
-        kind: Kind::File,
+        kind: file.kind(),
         dev: id.dev,
         ino: id.ino,
         nlink: file.nlink(),

@@ -262,7 +262,11 @@ fn narrow(base: &Path, explore: impl FnOnce(&Path) -> Harness, socket: impl FnOn
         [id(&before, &downloads), id(&before, &plugins)].into()
     );
     t.key(KeyCode::Esc);
+    assert!(Arc::ptr_eq(&before, t.app().result().unwrap()));
     assert_eq!(t.app().selection.set, [id(&before, &root)].into());
+    assert_eq!(survivors.map(|p| identity(p)), original);
+    assert_eq!(fs::read(&archive).unwrap(), b"archive");
+    assert_eq!(fs::read(&keep).unwrap(), b"plugin");
     mark(&mut t, &root);
     assert!(t.app().selection.set.is_empty());
     mark(&mut t, &archive);

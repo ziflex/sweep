@@ -1,5 +1,8 @@
 //! Real records and terminal transitions in a disposable home.
 
+#[path = "cache_fixture.rs"]
+mod cache_fixture;
+
 use super::*;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -179,4 +182,95 @@ fn native_application_comparison_reveals_resizes_rescans_and_restores() {
     pty.drain();
     assert_restored(&pty, &before);
     assert_eq!(fs::read(h.join("sentinel")).unwrap(), b"untouched");
+}
+
+fn preview_caches(pty: &mut Pty, home: &Path, root: &Path) {
+    pty.send(b"OG\r");
+    pty.wait_screen(140, 30, |s| s.contains("[ ] Include caches"));
+    // Clear every suggestion before choosing the disposable source.
+    pty.send(b"xa~/Apps\rC");
+    pty.wait_screen(140, 30, |s| cache_fixture::proposed(s, home, root));
+    wait_for_scope_redraw(pty);
+}
+
+#[test]
+fn cache_preview_cancel_help_and_exact_return_at_both_terminal_sizes() {
+    let (_dir, h) = home();
+    let (root, name) = cache_fixture::editor(&h);
+    let cache = root.join(name);
+    fs::create_dir_all(cache.join("tiles")).unwrap();
+    let archive = cache.join("tiles/archive");
+    fs::write(&archive, vec![3; 65536]).unwrap();
+    let mut pty = Pty::open(140, 30);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let child = sweep(&h)
+        .env("XDG_DATA_HOME", h.join("data"))
+        .env("XDG_DATA_DIRS", h.join("system"))
+        .env("XDG_CACHE_HOME", &root)
+        .args(["explore", "proj"])
+        .stdin(pty.stdio())
+        .stdout(pty.stdio())
+        .stderr(pty.stdio())
+        .spawn()
+        .unwrap();
+    pty.wait_screen(140, 30, |s| s.contains("big.bin"));
+    let leaf = root.file_name().unwrap().to_str().unwrap();
+    preview_caches(&mut pty, &h, &root);
+    pty.send(b"\x1b[D");
+    pty.wait_screen(140, 30, |s| s.contains("[Cancel]"));
+    wait_for_scope_redraw(&mut pty);
+    pty.send(b"\r");
+    pty.wait_screen(140, 30, |s| s.contains("big.bin"));
+    preview_caches(&mut pty, &h, &root);
+    pty.send(b"\r");
+    pty.wait_screen(140, 30, |s| {
+        s.contains("Allocated ↓") && s.contains("read-only")
+    });
+    wait_for_scope_redraw(&mut pty);
+    pty.send(b"C W");
+
+    let panel = |s: &str| {
+        s.contains("Applications · Caches")
+            && s.contains(cache.to_str().unwrap())
+            && s.contains("Writer unknown")
+            && s.contains("Measured cache")
+    };
+
+    pty.wait_screen(140, 30, panel);
+    resize_explorer(&pty, &child, 40, 10);
+    pty.wait_screen(40, 10, |s| {
+        s.contains("Possible match") && s.contains("below")
+    });
+    pty.send(b"?");
+    pty.wait_screen(40, 10, |s| s.contains("Applications · Help"));
+    pty.send(b"?");
+    pty.wait_screen(40, 10, |s| s.contains("Possible match"));
+    pty.send(b"\r");
+    pty.wait_screen(40, 10, |s| {
+        s.contains(name) && !s.contains("Possible match")
+    });
+    pty.send(b"\x1b");
+    pty.wait_screen(40, 10, |s| s.contains("Applications · Caches"));
+    resize_explorer(&pty, &child, 140, 30);
+    pty.wait_screen(140, 30, panel);
+    pty.send(b"\r");
+    pty.wait_screen(140, 30, |s| {
+        s.contains("Explorer")
+            && s.contains(leaf)
+            && s.contains(&format!("{name}/"))
+            && s.contains("Esc back")
+    });
+    pty.send(b"\x1b");
+    pty.wait_screen(140, 30, panel);
+    pty.send(b"\x1b");
+    pty.wait_screen(140, 30, |s| s.contains("Allocated ↓"));
+    pty.send(b"\x1b");
+    pty.wait_screen(140, 30, |s| {
+        s.contains("Overview") && !s.contains("Allocated ↓")
+    });
+    pty.send(b"q");
+    assert!(wait_exit(child).success());
+    pty.drain();
+    assert_restored(&pty, &before);
+    assert_eq!(fs::read(archive).unwrap(), vec![3; 65536]);
 }

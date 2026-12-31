@@ -164,6 +164,7 @@ pub enum Component {
 #[derive(Debug, Clone)]
 pub enum Effect {
     PreviewApplications,
+    IncludeCaches(super::driver::Locations),
     /// Start generation `generation` (cancelling and aborting the previous).
     Start {
         generation: u64,

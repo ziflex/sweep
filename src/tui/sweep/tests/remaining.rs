@@ -1,6 +1,7 @@
 use super::*;
 use std::sync::Mutex;
 
+mod caches;
 mod pipes;
 mod protection;
 mod recovery;

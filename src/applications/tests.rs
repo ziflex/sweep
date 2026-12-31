@@ -205,3 +205,113 @@ fn proposals_never_resolve_relative_locations_against_the_project() {
             .is_none()
     );
 }
+
+#[test]
+fn cache_home_is_opt_in_distinct_and_rechecked_after_source_edits() {
+    let home = Some(Path::new("/user"));
+
+    for configured in [None, Some(""), Some("relative"), Some("/elsewhere")] {
+        let vars = |key: &str| match key {
+            "XDG_CACHE_HOME" => configured.map(Into::into),
+            _ => None,
+        };
+        let mut locations = Locations::suggested(Platform::Linux, home, &|key| {
+            assert_ne!(key, "XDG_CACHE_HOME");
+            None
+        });
+        let original = locations.clone();
+        locations.include_caches(home, &vars);
+        let root = locations.cache_root().unwrap();
+        assert_eq!(locations.role(root), "Caches");
+        assert_eq!(&locations.paths[..root], &*original.paths);
+
+        let expected = if configured == Some("/elsewhere") {
+            "/elsewhere"
+        } else {
+            "/user/.cache"
+        };
+
+        assert_eq!(locations.paths[root], Path::new(expected));
+        assert_eq!(
+            locations.cache.as_ref().unwrap().note.is_some(),
+            configured == Some("relative")
+        );
+        assert_eq!(locations.revised(home, &vars), None);
+        locations.exclude_caches();
+        assert_eq!(locations, original);
+
+        locations.clear();
+        locations.include_caches(home, &vars);
+        assert!(!locations.can_scan());
+        locations.add("/apps".into(), false).unwrap();
+        locations.add("/files".into(), true).unwrap();
+        assert_eq!(locations.files(), 1..2);
+        assert_eq!(locations.cache_root(), Some(2));
+        let revised = locations
+            .revised(home, &|key| {
+                (key == "XDG_CACHE_HOME").then(|| "/changed".into())
+            })
+            .unwrap();
+        assert_eq!(revised.paths[2], Path::new("/changed"));
+        assert_eq!(&revised.paths[..2], &locations.paths[..2]);
+        assert!(!revised.same_scope(&locations));
+
+        locations.remove_last();
+        locations.add(expected.into(), true).unwrap();
+        let mut cache = locations.clone();
+        cache.remove_last();
+        cache.include_caches(home, &vars);
+        assert_eq!(cache.paths, locations.paths);
+        assert!(!cache.same_scope(&locations));
+    }
+}
+
+#[test]
+fn missing_cache_home_or_a_full_proposal_never_substitutes_another_root() {
+    for platform in [Platform::Darwin, Platform::Linux] {
+        let mut locations = Locations::suggested(platform, None, &|_| None);
+        let original = locations.paths.clone();
+        locations.include_caches(None, &|_| Some("relative".into()));
+        assert_eq!(locations.paths, original);
+        assert_eq!(locations.cache_root(), None);
+        assert!(
+            locations
+                .cache
+                .as_ref()
+                .unwrap()
+                .note
+                .unwrap()
+                .contains("Home unavailable")
+        );
+
+        locations.include_caches(None, &|key| {
+            (key == "XDG_CACHE_HOME").then(|| "/cache".into())
+        });
+        assert_eq!(
+            locations.cache_root().is_some(),
+            platform == Platform::Linux
+        );
+        locations.clear();
+
+        for i in 0..64 {
+            locations.add(format!("/source/{i}").into(), false).unwrap();
+        }
+
+        locations.include_caches(Some(Path::new("/user")), &|_| None);
+        assert_eq!(locations.cache_root(), None);
+        assert_eq!(locations.paths.len(), 64);
+        assert_eq!(locations.sources, 64);
+        assert!(
+            locations
+                .cache
+                .as_ref()
+                .unwrap()
+                .note
+                .unwrap()
+                .contains("64 locations")
+        );
+        assert!(locations.add("/more".into(), true).is_err());
+        locations.clear();
+        assert!(locations.cache.is_none());
+    }
+}
